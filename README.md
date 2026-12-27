@@ -1,6 +1,6 @@
 # espalier
 
-Git-native agentic readiness audit and fleet-sync CLI (`espalier`) with `libsql` index over JSONL/Markdown (inspired by `jayminwest/trellis`).
+Git-native specs and plans CLI (`espalier`) with `libsql` index over JSONL/Markdown (inspired by `seeds`).
 
 - Language: Rust
 - Internal interface: `libsql`

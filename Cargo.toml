@@ -2,7 +2,7 @@
 name = "espalier"
 version = "0.1.0"
 edition = "2024"
-description = "Git-native agentic readiness audit and fleet-sync CLI with libsql index over JSONL/Markdown"
+description = "Git-native specs and plans CLI with libsql index over JSONL/Markdown (inspired by seeds)"
 
 [[bin]]
 name = "espalier"
