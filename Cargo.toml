@@ -2,7 +2,7 @@
 name = "espalier"
 version = "0.1.0"
 edition = "2024"
-description = "Git-native specs and plans CLI with a Turso index (inspired by seeds)"
+description = "Standalone Git-native specs and plans CLI with a local Turso index"
 
 [[bin]]
 name = "espalier"
