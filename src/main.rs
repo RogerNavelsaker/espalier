@@ -14,6 +14,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+const INDEX_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Parser)]
 #[command(name = "espalier", about = "Git-native specs and plans CLI")]
 struct Cli {
@@ -302,11 +304,12 @@ impl Store {
             .dir()
             .join(format!("index-source-{}.jsonl", std::process::id()));
         jsonl::atomic_write_jsonl(&source, &source_records)?;
-        let database = index::rebuild(
+        let (database, _) = index::rebuild_if_changed_with_schema_version(
             self.dir().join("index.db"),
             &[Source {
                 path: source.clone(),
             }],
+            INDEX_SCHEMA_VERSION,
         )
         .await?;
         let _ = fs::remove_file(source);
@@ -456,7 +459,12 @@ async fn main() {
         _ => mode,
     };
     let command_name = command_name(&cli.command);
-    let store = Store::new(".");
+    let cwd = std::env::current_dir().unwrap_or_else(|error| {
+        eprintln!("failed to get current directory: {error}");
+        std::process::exit(ExitCode::General as i32);
+    });
+    let root = rhizome::find_store_root(&cwd, ".espalier").unwrap_or(cwd);
+    let store = Store::new(root);
     let result: Result<serde_json::Value> = async {
         match cli.command {
             Command::Init => { store.init()?; Ok(serde_json::json!({"root":".","espalierDir":".espalier"})) }
