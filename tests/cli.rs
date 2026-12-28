@@ -173,3 +173,19 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
     assert_eq!(run(&root, &["validate", "--json"])["valid"], false);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn toon_format_serializes_cli_envelope() {
+    let root = project("toon");
+    let output = Command::new(env!("CARGO_BIN_EXE_espalier"))
+        .current_dir(&root)
+        .args(["init", "--format", "toon"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("ok: true"), "{text}");
+    assert!(text.contains("data:"), "{text}");
+    assert!(text.contains("espalierDir:"), "{text}");
+    let _ = fs::remove_dir_all(root);
+}

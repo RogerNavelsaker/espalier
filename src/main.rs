@@ -4,7 +4,7 @@ use rhizome::{
     index::{self, Source, SourceRecord},
     jsonl,
     lock::{FileLock, LockMode},
-    output::{ExitCode, OutputMode},
+    output::{Envelope, ExitCode, OutputMode},
     ui::{self, DiagnosticLevel, Style},
 };
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ struct Cli {
     robot: bool,
     #[arg(long, global = true)]
     json: bool,
+    #[arg(long, global = true, value_parser = ["human", "json", "robot", "toon"])]
+    format: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -446,6 +448,13 @@ async fn main() {
         }
     };
     let cli = Cli::parse();
+    let mode = match cli.format.as_deref() {
+        Some("toon") => OutputMode::Toon,
+        Some("json") => OutputMode::Json,
+        Some("robot") => OutputMode::Robot,
+        Some("human") => OutputMode::Human,
+        _ => mode,
+    };
     let command_name = command_name(&cli.command);
     let store = Store::new(".");
     let result: Result<serde_json::Value> = async {
@@ -505,14 +514,19 @@ async fn main() {
             }
         }
     }.await;
-    let machine = cli.json || cli.robot || matches!(mode, OutputMode::Json | OutputMode::Robot);
+    let machine = cli.json || cli.robot || matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon);
     match result {
         Ok(data) if machine => {
             let mut object = serde_json::Map::new();
             object.insert("success".into(), true.into());
             object.insert("command".into(), command_name.into());
             object.extend(data.as_object().cloned().unwrap_or_default());
-            println!("{}", serde_json::Value::Object(object));
+            let value = serde_json::Value::Object(object);
+            if mode == OutputMode::Toon {
+                println!("{}", Envelope::success(value).to_toon().unwrap_or_default());
+            } else {
+                println!("{value}");
+            }
         }
         Ok(data) => println!(
             "{}",
@@ -524,10 +538,14 @@ async fn main() {
                 )]
             )])
         ),
-        Err(error) if machine => println!(
-            "{}",
-            serde_json::json!({"success":false,"command":command_name,"error":format!("{error:#}")})
-        ),
+        Err(error) if machine => {
+            let value = serde_json::json!({"success":false,"command":command_name,"error":format!("{error:#}")});
+            if mode == OutputMode::Toon {
+                println!("{}", Envelope::<serde_json::Value>::failure("command_failed", format!("{error:#}")).to_toon().unwrap_or_default());
+            } else {
+                println!("{value}");
+            }
+        },
         Err(error) => {
             eprintln!(
                 "{}",
