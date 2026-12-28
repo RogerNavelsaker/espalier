@@ -4,7 +4,8 @@ use rhizome::{
     index::{self, Source, SourceRecord},
     jsonl,
     lock::{FileLock, LockMode},
-    output::Envelope,
+    output::{Envelope, ExitCode, OutputMode},
+    ui::{self, DiagnosticLevel, Style},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,8 +17,12 @@ use std::{
 #[derive(Parser)]
 #[command(name = "espalier", about = "Git-native specs and plans CLI")]
 struct Cli {
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with_all = ["json", "format"])]
+    robot: bool,
+    #[arg(long, global = true, conflicts_with = "format")]
     json: bool,
+    #[arg(long, global = true, value_name = "MODE")]
+    format: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -258,6 +263,13 @@ fn timestamp() -> String {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    let output_mode = match OutputMode::for_stdout(std::env::args().skip(1)) {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(ExitCode::Usage as i32);
+        }
+    };
     let store = Store::new(".");
     let result: Result<serde_json::Value> = async {
         match cli.command {
@@ -290,7 +302,7 @@ async fn main() {
         }
     }
     .await;
-    if cli.json {
+    if matches!(output_mode, OutputMode::Json | OutputMode::Robot) {
         let envelope = match result {
             Ok(data) => Envelope::success(data),
             Err(error) => {
@@ -299,21 +311,32 @@ async fn main() {
         };
         println!("{}", envelope.to_json().unwrap_or_else(|_| "{}".into()));
     } else if let Err(error) = result {
-        eprintln!("error: {error:#}");
-        std::process::exit(1);
+        eprintln!(
+            "{}",
+            ui::diagnostic(
+                DiagnosticLevel::Error,
+                &format!("{error:#}"),
+                Style::for_stdout()
+            )
+        );
+        std::process::exit(ExitCode::General as i32);
     } else if let Ok(data) = result {
         if let Some(items) = data.as_array() {
-            for item in items {
-                println!(
-                    "{}\t{}\t{}\t{}",
-                    item["id"], item["kind"], item["status"], item["title"]
-                );
-            }
+            let rows = items
+                .iter()
+                .map(|item| {
+                    vec![
+                        item["id"].as_str().unwrap_or_default().to_owned(),
+                        item["kind"].as_str().unwrap_or_default().to_owned(),
+                        item["status"].as_str().unwrap_or_default().to_owned(),
+                        item["title"].as_str().unwrap_or_default().to_owned(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            println!("{}", ui::table(&["ID", "KIND", "STATUS", "TITLE"], &rows));
         } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&data).unwrap_or_default()
-            );
+            let rendered = serde_json::to_string_pretty(&data).unwrap_or_default();
+            println!("{}", ui::sections(&[("Result", &[("Data", &rendered)])]));
         }
     }
 }
