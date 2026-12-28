@@ -28,6 +28,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Init,
+    Validate,
     Spec {
         #[command(subcommand)]
         command: ArtifactCommand,
@@ -176,15 +177,13 @@ impl Store {
         Self { root: root.into() }
     }
     fn dir(&self) -> PathBuf {
-        self.root.join(".trellis")
+        self.root.join(".espalier")
     }
-    fn path(&self, kind: Kind, id: &str) -> PathBuf {
-        self.dir()
-            .join(match kind {
-                Kind::Spec => "specs",
-                Kind::Plan => "plans",
-            })
-            .join(format!("{id}.yaml"))
+    fn path(&self, kind: Kind, _id: &str) -> PathBuf {
+        self.dir().join(match kind { Kind::Spec => "specs.jsonl", Kind::Plan => "plans.jsonl" })
+    }
+    fn body_path(&self, id: &str) -> PathBuf {
+        self.dir().join("docs").join(format!("{id}.md"))
     }
     fn lock(&self) -> Result<FileLock> {
         Ok(FileLock::acquire(
@@ -194,18 +193,20 @@ impl Store {
         )?)
     }
     fn init(&self) -> Result<()> {
-        for directory in ["specs", "plans", "templates", "locks"] {
+        for directory in ["docs", "templates", "locks"] {
             fs::create_dir_all(self.dir().join(directory))?;
         }
         write_if_absent(&self.dir().join("events.jsonl"), "")?;
         write_if_absent(
             &self.dir().join("README.md"),
-            "# .trellis\n\nManaged repo-local specs, plans, and handoff artifacts for Trellis.\n",
+            "# .espalier\n\nManaged repo-local specs and plans.\n",
         )?;
         write_if_absent(
             &self.dir().join(".gitignore"),
-            "*\n!README.md\n!.gitignore\n!events.jsonl\n!specs/\n!specs/**\n!plans/\n!plans/**\n!templates/\n!templates/**\n",
+            "*\n!README.md\n!.gitignore\n!specs.jsonl\n!plans.jsonl\n!docs/\n!docs/**\n!templates/\n!templates/**\n",
         )?;
+        write_if_absent(&self.path(Kind::Spec, ""), "")?;
+        write_if_absent(&self.path(Kind::Plan, ""), "")?;
         Ok(())
     }
     fn read_spec(&self, id: &str) -> Result<Spec> {
@@ -214,18 +215,49 @@ impl Store {
     fn read_plan(&self, id: &str) -> Result<Plan> {
         self.read(Kind::Plan, id)
     }
-    fn read<T: for<'de> Deserialize<'de>>(&self, kind: Kind, id: &str) -> Result<T> {
-        let path = self.path(kind, id);
-        let text = fs::read_to_string(&path)
-            .with_context(|| format!("{} '{}' not found", kind_name(kind), id))?;
-        serde_yaml::from_str(&text)
-            .with_context(|| format!("corrupt {} '{}': invalid YAML schema", kind_name(kind), id))
+    fn read<T: for<'de> Deserialize<'de> + Serialize>(&self, kind: Kind, id: &str) -> Result<T> {
+        let text = fs::read_to_string(self.path(kind, id))?;
+        for line in text.lines() {
+            let mut value: serde_json::Value = serde_json::from_str(line).with_context(|| format!("corrupt {} JSONL", kind_name(kind)))?;
+            if value["id"] == id {
+                let body = fs::read_to_string(self.body_path(id)).with_context(|| format!("{} '{}' is missing Markdown body", kind_name(kind), id))?;
+                let content = body.lines().skip(1).collect::<Vec<_>>().join("\n").trim().to_owned();
+                value[if matches!(kind, Kind::Spec) { "objective" } else { "summary" }] = content.into();
+                return Ok(serde_json::from_value(value)?);
+            }
+        }
+        bail!("{} '{}' not found", kind_name(kind), id)
     }
     fn write<T: Serialize>(&self, kind: Kind, id: &str, value: &T) -> Result<()> {
-        fs::create_dir_all(self.path(kind, id).parent().unwrap())?;
-        let yaml = serde_yaml::to_string(value)?;
-        jsonl::atomic_write(self.path(kind, id), yaml.as_bytes())?;
+        fs::create_dir_all(self.dir().join("docs"))?;
+        let path = self.path(kind, id);
+        let mut records = fs::read_to_string(&path).unwrap_or_default().lines().filter(|line| !line.trim().is_empty()).map(serde_json::from_str::<serde_json::Value>).collect::<std::result::Result<Vec<_>, _>>()?;
+        records.retain(|record| record["id"] != id);
+        let mut metadata = serde_json::to_value(value)?;
+        let body = metadata.as_object_mut().unwrap().remove(if matches!(kind, Kind::Spec) { "objective" } else { "summary" }).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+        records.push(metadata);
+        records.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        let lines = records.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        jsonl::atomic_write(path, lines.as_bytes())?;
+        jsonl::atomic_write(self.body_path(id), format!("# {}\n\n{}\n", serde_json::to_value(value)?["title"].as_str().unwrap_or(id), body).as_bytes())?;
         Ok(())
+    }
+    fn validate(&self) -> Result<Vec<String>> {
+        let mut problems = Vec::new();
+        let mut expected = std::collections::BTreeSet::new();
+        for kind in [Kind::Spec, Kind::Plan] {
+            let path = self.path(kind, "");
+            if !path.exists() { problems.push(format!("missing {}", path.display())); continue; }
+            for line in fs::read_to_string(path)?.lines().filter(|line| !line.trim().is_empty()) {
+                let value: serde_json::Value = serde_json::from_str(line)?;
+                let id = value["id"].as_str().unwrap_or_default();
+                expected.insert(format!("{id}.md"));
+                if !self.body_path(id).is_file() { problems.push(format!("missing Markdown body for {id}")); }
+            }
+        }
+        let docs = self.dir().join("docs");
+        if docs.exists() { for entry in fs::read_dir(docs)? { let path = entry?.path(); if path.extension().is_some_and(|ext| ext == "md") && !expected.contains(&path.file_name().unwrap().to_string_lossy().to_string()) { problems.push(format!("orphan Markdown body {}", path.display())); } } }
+        Ok(problems)
     }
     async fn list(
         &self,
@@ -236,19 +268,16 @@ impl Store {
     ) -> Result<Vec<serde_json::Value>> {
         let dir = self.path(kind, "").parent().unwrap().to_path_buf();
         let mut files = fs::read_dir(dir)
-            .with_context(|| ".trellis is not initialized; run `espalier init` first".to_owned())?
+            .with_context(|| ".espalier is not initialized; run `espalier init` first".to_owned())?
             .filter_map(std::result::Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
             .collect::<Vec<_>>();
         files.sort();
         let mut records = Vec::new();
-        for path in files {
-            let id = path.file_stem().unwrap().to_string_lossy();
-            let value: serde_json::Value = match kind {
-                Kind::Spec => serde_json::to_value(self.read_spec(&id)?)?,
-                Kind::Plan => serde_json::to_value(self.read_plan(&id)?)?,
-            };
+        for path in files.into_iter().filter(|path| *path == self.path(kind, "")) {
+          for line in fs::read_to_string(path)?.lines().filter(|line| !line.trim().is_empty()) {
+            let value: serde_json::Value = serde_json::from_str(line)?;
             if status.is_some_and(|s| value["status"] != s.to_string())
                 || seed.is_some_and(|s| value["seed"] != s)
                 || spec.is_some_and(|s| value["spec"] != s)
@@ -256,6 +285,7 @@ impl Store {
                 continue;
             }
             records.push(value);
+          }
         }
         let source_records = records
             .iter()
@@ -420,15 +450,15 @@ async fn main() {
     let store = Store::new(".");
     let result: Result<serde_json::Value> = async {
         match cli.command {
-            Command::Init => { store.init()?; Ok(serde_json::json!({"root":".","trellisDir":".trellis"})) }
+            Command::Init => { store.init()?; Ok(serde_json::json!({"root":".","espalierDir":".espalier"})) }
+            Command::Validate => { let problems = store.validate()?; Ok(serde_json::json!({"valid":problems.is_empty(),"problems":problems})) }
             Command::Spec { command } | Command::Plan { command } => {
                 let is_spec = command_name.starts_with("spec ");
                 let kind = if is_spec { Kind::Spec } else { Kind::Plan };
                 match command {
                     ArtifactCommand::Create { id, title, seed, spec, objective, summary, constraints, acceptance, references, steps } => {
                         let _lock = store.lock()?;
-                        let path = store.path(kind, &id);
-                        if path.exists() { bail!("{} '{}' already exists", kind_name(kind), id); }
+                        if match kind { Kind::Spec => store.read_spec(&id).is_ok(), Kind::Plan => store.read_plan(&id).is_ok() } { bail!("{} '{}' already exists", kind_name(kind), id); }
                         let now = timestamp();
                         let value = match kind {
                             Kind::Spec => serde_json::to_value(Spec { id: id.clone(), title, seed, status: Status::Draft, created_at: now.clone(), updated_at: now, completed_at: None, completion_summary: None, objective: objective.unwrap_or_default(), constraints, acceptance, references })?,
@@ -514,6 +544,7 @@ async fn main() {
 fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Init => "init",
+        Command::Validate => "validate",
         Command::Spec { command } => match command {
             ArtifactCommand::Create { .. } => "spec create",
             ArtifactCommand::Update { .. } => "spec update",
@@ -540,37 +571,6 @@ fn command_name(command: &Command) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn trellis_fixture_records_round_trip() {
-        for (path, kind) in [
-            ("tests/fixtures/specs/auth-refresh.yaml", Kind::Spec),
-            ("tests/fixtures/specs/minimal-draft.yaml", Kind::Spec),
-            ("tests/fixtures/plans/auth-refresh-v1.yaml", Kind::Plan),
-            ("tests/fixtures/plans/standalone-draft.yaml", Kind::Plan),
-        ] {
-            let text = fs::read_to_string(path).unwrap();
-            let value =
-                match kind {
-                    Kind::Spec => serde_yaml::from_str::<Spec>(&text)
-                        .map(|x| serde_yaml::to_string(&x).unwrap()),
-                    Kind::Plan => serde_yaml::from_str::<Plan>(&text)
-                        .map(|x| serde_yaml::to_string(&x).unwrap()),
-                }
-                .unwrap();
-            match kind {
-                Kind::Spec => {
-                    let a: Spec = serde_yaml::from_str(&text).unwrap();
-                    let b: Spec = serde_yaml::from_str(&value).unwrap();
-                    assert_eq!(a, b);
-                }
-                Kind::Plan => {
-                    let a: Plan = serde_yaml::from_str(&text).unwrap();
-                    let b: Plan = serde_yaml::from_str(&value).unwrap();
-                    assert_eq!(a, b);
-                }
-            }
-        }
-    }
     #[tokio::test]
     async fn lifecycle_and_turso_index_rebuild() {
         let root =
