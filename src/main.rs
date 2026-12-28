@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use rhizome::{
     index::{self, Source, SourceRecord},
     jsonl,
@@ -32,6 +32,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Init,
+    Doctor,
+    Completions {
+        shell: String,
+    },
     Validate,
     Spec {
         #[command(subcommand)]
@@ -468,6 +472,24 @@ async fn main() {
     let result: Result<serde_json::Value> = async {
         match cli.command {
             Command::Init => { store.init()?; Ok(serde_json::json!({"root":".","espalierDir":".espalier"})) }
+            Command::Doctor => {
+                let sources = ["specs.jsonl", "plans.jsonl"].into_iter().map(|name| Source { path: store.dir().join(name) }).collect::<Vec<_>>();
+                let report = rhizome::doctor::doctor(store.dir(), store.dir().join("locks/.lock"), store.dir().join("index.db"), &sources, INDEX_SCHEMA_VERSION).await?;
+                Ok(serde_json::json!({"storeRootExists":report.store_root_exists,"lockWritable":report.lock_writable,"indexFresh":report.index_fresh,"schemaVersion":report.schema_version}))
+            }
+            Command::Completions { shell } => {
+                let shell = match shell.as_str() {
+                    "bash" => rhizome::completions::CompletionShell::Bash,
+                    "zsh" => rhizome::completions::CompletionShell::Zsh,
+                    "fish" => rhizome::completions::CompletionShell::Fish,
+                    "nushell" => rhizome::completions::CompletionShell::Nushell,
+                    "powershell" => rhizome::completions::CompletionShell::PowerShell,
+                    _ => bail!("unsupported shell '{shell}'; expected bash, zsh, fish, nushell, or powershell"),
+                };
+                let mut output = Vec::new();
+                rhizome::completions::generate_completions(&mut Cli::command(), shell, &mut output);
+                Ok(serde_json::json!({"script": String::from_utf8(output)?}))
+            }
             Command::Validate => { let problems = store.validate()?; Ok(serde_json::json!({"valid":problems.is_empty(),"problems":problems})) }
             Command::Spec { command } | Command::Plan { command } => {
                 let is_spec = command_name.starts_with("spec ");
@@ -571,6 +593,8 @@ fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Init => "init",
         Command::Validate => "validate",
+        Command::Doctor => "doctor",
+        Command::Completions { .. } => "completions",
         Command::Spec { command } => match command {
             ArtifactCommand::Create { .. } => "spec create",
             ArtifactCommand::Update { .. } => "spec update",
