@@ -1,5 +1,5 @@
 /target/
-*.db
-*.db-wal
-*.db-shm
+.espalier/index.db*
+.espalier/index-source-*.jsonl
+.espalier/.lock
 .DS_Store
