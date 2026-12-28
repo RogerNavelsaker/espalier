@@ -38,8 +38,17 @@ fn fixture_schema_cli_round_trip_and_json_robot_output() {
     )
     .unwrap();
     fs::create_dir_all(root.join(".espalier/docs")).unwrap();
-    for id in ["auth-refresh", "minimal-draft", "auth-refresh-v1", "standalone-draft"] {
-        fs::copy(fixtures.join(format!("{id}.md")), root.join(format!(".espalier/docs/{id}.md"))).unwrap();
+    for id in [
+        "auth-refresh",
+        "minimal-draft",
+        "auth-refresh-v1",
+        "standalone-draft",
+    ] {
+        fs::copy(
+            fixtures.join(format!("{id}.md")),
+            root.join(format!(".espalier/docs/{id}.md")),
+        )
+        .unwrap();
     }
     let listed = run(&root, &["spec", "list", "--status", "active", "--json"]);
     assert_eq!(listed["success"], true);
@@ -187,5 +196,39 @@ fn toon_format_serializes_cli_envelope() {
     assert!(text.contains("ok: true"), "{text}");
     assert!(text.contains("data:"), "{text}");
     assert!(text.contains("espalierDir:"), "{text}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn doctor_reports_store_and_completions_generate_shell_script() {
+    let root = project("doctor-completions");
+    let output = Command::new(env!("CARGO_BIN_EXE_espalier"))
+        .current_dir(&root)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doctor: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doctor["command"], "doctor");
+    assert_eq!(doctor["storeRootExists"], false);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_espalier"))
+        .current_dir(&root)
+        .args(["completions", "bash"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let script = String::from_utf8(output.stdout).unwrap();
+    assert!(script.contains("espalier"));
+    assert!(script.contains("doctor"));
+    assert!(script.contains("completions"));
     let _ = fs::remove_dir_all(root);
 }
