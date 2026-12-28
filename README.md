@@ -1,10 +1,10 @@
 # espalier
 
-Rust implementation of Trellis's Git-native specs and plans workflow, backed by Rhizome's lock, JSONL, Turso index, output, and UI primitives.
+Espalier is a standalone Git-native tool for managing specifications and plans. It stores records and Markdown documents in each repository's `.espalier/` directory, with a local Turso index for fast queries. Rhizome provides shared storage, locking, output, and UI primitives.
 
-## Storage compatibility
+## Storage format
 
-Espalier reads and writes Trellis-compatible YAML artifacts under `.trellis/specs/<id>.yaml` and `.trellis/plans/<id>.yaml`. Record fields use Trellis's camelCase JSON contract (`createdAt`, `updatedAt`, `completedAt`, `completionSummary`); spec statuses are `draft`, `active`, and `done`, and plan statuses also include `blocked`. The derived Turso index is stored at `.trellis/index.db`.
+Specs and plans are stored in `.espalier/specs.jsonl` and `.espalier/plans.jsonl`; associated Markdown documents live under `.espalier/docs/`. Record fields use a camelCase JSON contract (`createdAt`, `updatedAt`, `completedAt`, `completionSummary`); spec statuses are `draft`, `active`, and `done`, and plan statuses also include `blocked`. The derived Turso index is stored at `.espalier/index.db`.
 
 ## Commands
 
@@ -17,4 +17,4 @@ espalier plan create auth-refresh-v1 --title "Implement refresh" --spec auth-ref
 espalier plan start auth-refresh-v1
 ```
 
-`--json` and `--robot` return one Trellis-compatible JSON result object on stdout.
+`--json` and `--robot` return a single JSON result object on stdout.
