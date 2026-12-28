@@ -4,7 +4,7 @@ Rust implementation of Trellis's Git-native specs and plans workflow, backed by 
 
 ## Storage compatibility
 
-Espalier reads and writes Trellis-compatible YAML artifacts under `.trellis/specs/<id>.yaml` and `.trellis/plans/<id>.yaml`. Record fields use Trellis's camelCase JSON contract (`createdAt`, `updatedAt`, `completedAt`, `completionSummary`); spec statuses are `draft`, `active`, and `done`, and plan statuses also include `blocked`. The derived Turso index is stored at `.trellis/index.db`.
+Espalier reads and writes its JSONL and Markdown artifacts under `.espalier/`. Record fields use a camelCase JSON contract (`createdAt`, `updatedAt`, `completedAt`, `completionSummary`); spec statuses are `draft`, `active`, and `done`, and plan statuses also include `blocked`. The derived Turso index is stored at `.espalier/index.db`.
 
 ## Commands
 

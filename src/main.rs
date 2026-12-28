@@ -467,7 +467,9 @@ async fn main() {
         eprintln!("failed to get current directory: {error}");
         std::process::exit(ExitCode::General as i32);
     });
-    let root = rhizome::find_store_root(&cwd, ".espalier").unwrap_or(cwd);
+    let root = rhizome::StoreRef::discover(&cwd, "espalier", ".espalier")
+        .map(|store| store.root)
+        .unwrap_or(cwd);
     let store = Store::new(root);
     let result: Result<serde_json::Value> = async {
         match cli.command {
