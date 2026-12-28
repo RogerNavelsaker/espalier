@@ -1,0 +1,16 @@
+id: auth-refresh
+title: Refresh authentication sessions
+seed: SEED-42
+status: active
+createdAt: 2026-01-03T10:00:00.000Z
+updatedAt: 2026-01-04T11:30:00.000Z
+objective: Renew expired access tokens without interrupting active sessions.
+constraints:
+  - Keep refresh tokens out of logs.
+  - Preserve the existing public API.
+acceptance:
+  - Expired access tokens renew successfully.
+  - Invalid refresh tokens return an authentication error.
+references:
+  - src/auth/session.rs
+  - https://example.test/auth-refresh
