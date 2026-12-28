@@ -28,25 +28,32 @@ fn fixture_schema_cli_round_trip_and_json_robot_output() {
     run(&root, &["init", "--json"]);
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     fs::copy(
-        fixtures.join("specs/auth-refresh.yaml"),
-        root.join(".trellis/specs/auth-refresh.yaml"),
+        fixtures.join("specs.jsonl"),
+        root.join(".espalier/specs.jsonl"),
     )
     .unwrap();
     fs::copy(
-        fixtures.join("plans/auth-refresh-v1.yaml"),
-        root.join(".trellis/plans/auth-refresh-v1.yaml"),
+        fixtures.join("plans.jsonl"),
+        root.join(".espalier/plans.jsonl"),
     )
     .unwrap();
+    fs::create_dir_all(root.join(".espalier/docs")).unwrap();
+    for id in ["auth-refresh", "minimal-draft", "auth-refresh-v1", "standalone-draft"] {
+        fs::copy(fixtures.join(format!("{id}.md")), root.join(format!(".espalier/docs/{id}.md"))).unwrap();
+    }
     let listed = run(&root, &["spec", "list", "--status", "active", "--json"]);
     assert_eq!(listed["success"], true);
     assert_eq!(listed["command"], "spec list");
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["specs"][0]["createdAt"], "2026-01-03T10:00:00.000Z");
     let shown = run(&root, &["plan", "show", "auth-refresh-v1", "--robot"]);
+    assert_eq!(run(&root, &["validate", "--json"])["valid"], true);
     assert_eq!(shown["success"], true);
     assert_eq!(shown["command"], "plan show");
     assert_eq!(shown["plan"]["steps"].as_array().unwrap().len(), 3);
-    assert!(root.join(".trellis/index.db").exists());
+    assert!(root.join(".espalier/index.db").exists());
+    fs::write(root.join(".espalier/docs/orphan.md"), "# orphan\n").unwrap();
+    assert_eq!(run(&root, &["validate", "--json"])["valid"], false);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -70,6 +77,8 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
         ],
     );
     assert_eq!(created_spec["spec"]["status"], "draft");
+    assert!(root.join(".espalier/specs.jsonl").exists());
+    assert!(root.join(".espalier/docs/session-spec.md").exists());
     let updated_spec = run(
         &root,
         &[
@@ -159,6 +168,8 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
         ],
     );
     assert_eq!(completed["spec"]["status"], "done");
-    assert!(root.join(".trellis/index.db").exists());
+    assert!(root.join(".espalier/index.db").exists());
+    fs::write(root.join(".espalier/docs/orphan.md"), "# orphan\n").unwrap();
+    assert_eq!(run(&root, &["validate", "--json"])["valid"], false);
     let _ = fs::remove_dir_all(root);
 }
