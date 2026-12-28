@@ -1,3 +1,5 @@
 /target/
 .espalier/index.db*
+.espalier/index-source-*.jsonl
+.espalier/.lock
 .DS_Store
