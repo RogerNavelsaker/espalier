@@ -926,7 +926,7 @@ async fn main() {
     let mut rest = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if matches!(arg.as_str(), "--json" | "--robot" | "--quiet") || arg.starts_with("--format=")
+        if matches!(arg.as_str(), "--robot" | "--quiet") || arg.starts_with("--format=")
         {
             leading.push(arg.clone());
         } else if arg == "--format" {
@@ -964,7 +964,7 @@ async fn main() {
             std::process::exit(ExitCode::Usage as i32);
         }
     };
-    let mode = if cli.output.json || cli.output.robot || cli.output.format.is_some() {
+    let mode = if cli.output.robot || cli.output.format.is_some() {
         cli.output.resolve()
     } else {
         mode

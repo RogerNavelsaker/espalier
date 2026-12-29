@@ -25,7 +25,7 @@ fn run(root: &PathBuf, args: &[&str]) -> Value {
 #[test]
 fn fixture_schema_cli_round_trip_and_json_robot_output() {
     let root = project("fixture");
-    run(&root, &["init", "--json"]);
+    run(&root, &["init", "--format", "json"]);
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     fs::copy(
         fixtures.join("specs.jsonl"),
@@ -50,26 +50,26 @@ fn fixture_schema_cli_round_trip_and_json_robot_output() {
         )
         .unwrap();
     }
-    let listed = run(&root, &["spec", "list", "--status", "active", "--json"]);
+    let listed = run(&root, &["spec", "list", "--status", "active", "--format", "json"]);
     assert_eq!(listed["success"], true);
     assert_eq!(listed["command"], "spec list");
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["specs"][0]["createdAt"], "2026-01-03T10:00:00.000Z");
     let shown = run(&root, &["plan", "show", "auth-refresh-v1", "--robot"]);
-    assert_eq!(run(&root, &["validate", "--json"])["valid"], true);
+    assert_eq!(run(&root, &["validate", "--format", "json"])["valid"], true);
     assert_eq!(shown["success"], true);
     assert_eq!(shown["command"], "plan show");
     assert_eq!(shown["plan"]["steps"].as_array().unwrap().len(), 3);
     assert!(root.join(".espalier/index.db").exists());
     fs::write(root.join(".espalier/docs/orphan.md"), "# orphan\n").unwrap();
-    assert_eq!(run(&root, &["validate", "--json"])["valid"], false);
+    assert_eq!(run(&root, &["validate", "--format", "json"])["valid"], false);
     let _ = fs::remove_dir_all(root);
 }
 
 #[test]
 fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
     let root = project("lifecycle");
-    run(&root, &["init", "--json"]);
+    run(&root, &["init", "--format", "json"]);
     let created_spec = run(
         &root,
         &[
@@ -82,7 +82,7 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
             "Renew sessions safely",
             "--acceptance",
             "Expired tokens renew",
-            "--json",
+            "--format", "json",
         ],
     );
     assert_eq!(created_spec["spec"]["status"], "draft");
@@ -96,14 +96,14 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
             "session-spec",
             "--objective",
             "Renew sessions without interruption",
-            "--json",
+            "--format", "json",
         ],
     );
     assert_eq!(
         updated_spec["spec"]["objective"],
         "Renew sessions without interruption"
     );
-    run(&root, &["spec", "start", "session-spec", "--json"]);
+    run(&root, &["spec", "start", "session-spec", "--format", "json"]);
     let created_plan = run(
         &root,
         &[
@@ -118,7 +118,7 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
             "Build and verify renewal",
             "--step",
             "Implement token refresh",
-            "--json",
+            "--format", "json",
         ],
     );
     assert_eq!(created_plan["plan"]["spec"], "session-spec");
@@ -130,14 +130,14 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
             "session-plan",
             "--summary",
             "Build, test, and verify renewal",
-            "--json",
+            "--format", "json",
         ],
     );
     assert_eq!(
         updated_plan["plan"]["summary"],
         "Build, test, and verify renewal"
     );
-    run(&root, &["plan", "start", "session-plan", "--json"]);
+    run(&root, &["plan", "start", "session-plan", "--format", "json"]);
     run(
         &root,
         &[
@@ -149,7 +149,7 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
             "--robot",
         ],
     );
-    let resumed = run(&root, &["plan", "resume", "session-plan", "--json"]);
+    let resumed = run(&root, &["plan", "resume", "session-plan", "--format", "json"]);
     assert_eq!(resumed["plan"]["status"], "active");
     run(
         &root,
@@ -159,10 +159,10 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
             "session-plan",
             "--summary",
             "Renewal shipped",
-            "--json",
+            "--format", "json",
         ],
     );
-    let listed = run(&root, &["plan", "list", "--status", "done", "--json"]);
+    let listed = run(&root, &["plan", "list", "--status", "done", "--format", "json"]);
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["plans"][0]["id"], "session-plan");
     let completed = run(
@@ -173,13 +173,13 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
             "session-spec",
             "--summary",
             "Session behavior delivered",
-            "--json",
+            "--format", "json",
         ],
     );
     assert_eq!(completed["spec"]["status"], "done");
     assert!(root.join(".espalier/index.db").exists());
     fs::write(root.join(".espalier/docs/orphan.md"), "# orphan\n").unwrap();
-    assert_eq!(run(&root, &["validate", "--json"])["valid"], false);
+    assert_eq!(run(&root, &["validate", "--format", "json"])["valid"], false);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -204,7 +204,7 @@ fn doctor_reports_store_and_completions_generate_shell_script() {
     let root = project("doctor-completions");
     let output = Command::new(env!("CARGO_BIN_EXE_espalier"))
         .current_dir(&root)
-        .args(["doctor", "--json"])
+        .args(["doctor", "--format", "json"])
         .output()
         .unwrap();
     assert!(
@@ -244,9 +244,9 @@ fn output(root: &PathBuf, args: &[&str]) -> std::process::Output {
 #[test]
 fn security_transitions_and_event_audit() {
     let root = project("audit");
-    run(&root, &["init", "--json"]);
+    run(&root, &["init", "--format", "json"]);
     for id in ["../escape", "", "bad/name", "bad..name", "bad.name"] {
-        let result = output(&root, &["spec", "create", id, "--title", "X", "--json"]);
+        let result = output(&root, &["spec", "create", id, "--title", "X", "--format", "json"]);
         assert!(!result.status.success());
         let error: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(error["success"], false);
@@ -284,10 +284,10 @@ fn security_transitions_and_event_audit() {
             "Spec",
             "--objective",
             "spec body",
-            "--json",
+            "--format", "json",
         ],
     );
-    run(&root, &["spec", "start", "same", "--json"]);
+    run(&root, &["spec", "start", "same", "--format", "json"]);
     run(
         &root,
         &[
@@ -300,36 +300,36 @@ fn security_transitions_and_event_audit() {
             "same",
             "--summary",
             "plan body",
-            "--json",
+            "--format", "json",
         ],
     );
     assert_eq!(
-        run(&root, &["spec", "list", "--json"])["specs"][0]["objective"],
+        run(&root, &["spec", "list", "--format", "json"])["specs"][0]["objective"],
         "spec body"
     );
     assert_eq!(
-        run(&root, &["plan", "list", "--json"])["plans"][0]["summary"],
+        run(&root, &["plan", "list", "--format", "json"])["plans"][0]["summary"],
         "plan body"
     );
     assert!(
         !output(
             &root,
-            &["spec", "complete", "same", "--summary", "done", "--json"]
+            &["spec", "complete", "same", "--summary", "done", "--format", "json"]
         )
         .status
         .success()
     );
-    run(&root, &["plan", "start", "same", "--json"]);
+    run(&root, &["plan", "start", "same", "--format", "json"]);
     run(
         &root,
-        &["plan", "block", "same", "--reason", "waiting", "--json"],
+        &["plan", "block", "same", "--reason", "waiting", "--format", "json"],
     );
     assert_eq!(
-        run(&root, &["plan", "show", "same", "--json"])["plan"]["blockReason"],
+        run(&root, &["plan", "show", "same", "--format", "json"])["plan"]["blockReason"],
         "waiting"
     );
     assert_eq!(
-        run(&root, &["audit", "--json"])["blocked"]
+        run(&root, &["audit", "--format", "json"])["blocked"]
             .as_array()
             .unwrap()
             .len(),
@@ -338,7 +338,7 @@ fn security_transitions_and_event_audit() {
     assert!(
         !output(
             &root,
-            &["plan", "update", "same", "--status", "done", "--json"]
+            &["plan", "update", "same", "--status", "done", "--format", "json"]
         )
         .status
         .success()
@@ -353,7 +353,7 @@ fn security_transitions_and_event_audit() {
             "done",
             "--summary",
             "finished",
-            "--json",
+            "--format", "json",
         ],
     );
     assert!(plan["plan"]["completedAt"].is_string());
@@ -365,11 +365,11 @@ fn security_transitions_and_event_audit() {
             "same",
             "--summary",
             "finished",
-            "--json",
+            "--format", "json",
         ],
     );
     assert!(
-        run(&root, &["event", "list", "--json"])["count"]
+        run(&root, &["event", "list", "--format", "json"])["count"]
             .as_u64()
             .unwrap()
             >= 6
@@ -384,7 +384,7 @@ fn security_transitions_and_event_audit() {
     let toon = output(&root, &["plan", "show", "missing", "--format", "toon"]);
     assert!(!toon.status.success());
     assert!(String::from_utf8_lossy(&toon.stdout).contains("ok: false"));
-    let completion = output(&root, &["completions", "bash", "--json"]);
+    let completion = output(&root, &["completions", "bash", "--format", "json"]);
     assert!(completion.status.success());
     assert!(
         !String::from_utf8_lossy(&completion.stdout)
@@ -397,10 +397,10 @@ fn security_transitions_and_event_audit() {
 #[test]
 fn legacy_markdown_and_blank_lines_remain_readable() {
     let root = project("legacy-body");
-    run(&root, &["init", "--json"]);
+    run(&root, &["init", "--format", "json"]);
     run(
         &root,
-        &["spec", "create", "legacy", "--title", "Title", "--json"],
+        &["spec", "create", "legacy", "--title", "Title", "--format", "json"],
     );
     let metadata = root.join(".espalier/specs.jsonl");
     let text = fs::read_to_string(&metadata).unwrap();
@@ -411,10 +411,10 @@ fn legacy_markdown_and_blank_lines_remain_readable() {
         "# Other heading\nFirst line\n",
     )
     .unwrap();
-    let shown = run(&root, &["spec", "show", "legacy", "--json"]);
+    let shown = run(&root, &["spec", "show", "legacy", "--format", "json"]);
     assert_eq!(shown["spec"]["objective"], "# Other heading\nFirst line");
     assert_eq!(
-        run(&root, &["spec", "list", "--json"])["specs"][0]["objective"],
+        run(&root, &["spec", "list", "--format", "json"])["specs"][0]["objective"],
         "# Other heading\nFirst line"
     );
     let _ = fs::remove_dir_all(root);
@@ -423,7 +423,7 @@ fn legacy_markdown_and_blank_lines_remain_readable() {
 #[test]
 fn verification_receipts_guard_completion_and_detect_content_changes() {
     let root = project("receipts");
-    run(&root, &["init", "--json"]);
+    run(&root, &["init", "--format", "json"]);
     fs::write(root.join("source.txt"), "first").unwrap();
     run(
         &root,
@@ -435,33 +435,33 @@ fn verification_receipts_guard_completion_and_detect_content_changes() {
             "Test",
             "--acceptance",
             "cmd: test -f source.txt",
-            "--json",
+            "--format", "json",
         ],
     );
-    run(&root, &["spec", "start", "s", "--json"]);
+    run(&root, &["spec", "start", "s", "--format", "json"]);
     assert!(
         !output(
             &root,
-            &["spec", "complete", "s", "--summary", "done", "--json"]
+            &["spec", "complete", "s", "--summary", "done", "--format", "json"]
         )
         .status
         .success()
     );
-    let verified = run(&root, &["verify", "s", "--json"]);
+    let verified = run(&root, &["verify", "s", "--format", "json"]);
     assert_eq!(verified["status"], "pass");
     assert_eq!(verified["receipts"][0]["exit_code"], 0);
     assert!(verified["receipts"][0]["timestamp"].is_string());
     fs::write(root.join("source.txt"), "changed").unwrap();
     let stale = output(
         &root,
-        &["spec", "complete", "s", "--summary", "done", "--json"],
+        &["spec", "complete", "s", "--summary", "done", "--format", "json"],
     );
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stdout).contains("stale"));
-    run(&root, &["verify", "s", "--json"]);
+    run(&root, &["verify", "s", "--format", "json"]);
     run(
         &root,
-        &["spec", "complete", "s", "--summary", "done", "--json"],
+        &["spec", "complete", "s", "--summary", "done", "--format", "json"],
     );
 
     run(
@@ -474,11 +474,11 @@ fn verification_receipts_guard_completion_and_detect_content_changes() {
             "Bad",
             "--acceptance",
             "cmd: exit 7",
-            "--json",
+            "--format", "json",
         ],
     );
-    run(&root, &["spec", "start", "bad", "--json"]);
-    let failed = run(&root, &["verify", "bad", "--json"]);
+    run(&root, &["spec", "start", "bad", "--format", "json"]);
+    let failed = run(&root, &["verify", "bad", "--format", "json"]);
     assert_eq!(failed["status"], "fail");
     assert_eq!(failed["receipts"][0]["exit_code"], 7);
     assert!(
@@ -492,7 +492,7 @@ fn verification_receipts_guard_completion_and_detect_content_changes() {
                 "done",
                 "--summary",
                 "bypass",
-                "--json"
+                "--format", "json"
             ]
         )
         .status
@@ -501,7 +501,7 @@ fn verification_receipts_guard_completion_and_detect_content_changes() {
     assert!(
         !output(
             &root,
-            &["spec", "complete", "bad", "--summary", "done", "--json"]
+            &["spec", "complete", "bad", "--summary", "done", "--format", "json"]
         )
         .status
         .success()
@@ -515,7 +515,7 @@ fn verification_receipts_guard_completion_and_detect_content_changes() {
             "--summary",
             "done",
             "--force",
-            "--json",
+            "--format", "json",
         ],
     );
     let _ = fs::remove_dir_all(root);
@@ -524,7 +524,7 @@ fn verification_receipts_guard_completion_and_detect_content_changes() {
 #[test]
 fn linked_plan_verification_and_force() {
     let root = project("plan-receipts");
-    run(&root, &["init", "--json"]);
+    run(&root, &["init", "--format", "json"]);
     run(
         &root,
         &[
@@ -535,21 +535,21 @@ fn linked_plan_verification_and_force() {
             "Spec",
             "--acceptance",
             "cmd: false",
-            "--json",
+            "--format", "json",
         ],
     );
     run(
         &root,
         &[
-            "plan", "create", "p", "--title", "Plan", "--spec", "s", "--json",
+            "plan", "create", "p", "--title", "Plan", "--spec", "s", "--format", "json",
         ],
     );
-    run(&root, &["plan", "start", "p", "--json"]);
-    assert_eq!(run(&root, &["verify", "p", "--json"])["status"], "fail");
+    run(&root, &["plan", "start", "p", "--format", "json"]);
+    assert_eq!(run(&root, &["verify", "p", "--format", "json"])["status"], "fail");
     assert!(
         !output(
             &root,
-            &["plan", "complete", "p", "--summary", "done", "--json"]
+            &["plan", "complete", "p", "--summary", "done", "--format", "json"]
         )
         .status
         .success()
@@ -563,7 +563,7 @@ fn linked_plan_verification_and_force() {
             "--summary",
             "done",
             "--force",
-            "--json",
+            "--format", "json",
         ],
     );
     let _ = fs::remove_dir_all(root);
@@ -572,7 +572,7 @@ fn linked_plan_verification_and_force() {
 #[test]
 fn attachments_validate_seeds_and_embed_context_in_dispatch() {
     let root = project("binder");
-    run(&root, &["init", "--json"]);
+    run(&root, &["init", "--format", "json"]);
     run(
         &root,
         &[
@@ -587,7 +587,7 @@ fn attachments_validate_seeds_and_embed_context_in_dispatch() {
             "Do not break data",
             "--acceptance",
             "cmd: true",
-            "--json",
+            "--format", "json",
         ],
     );
     run(
@@ -602,7 +602,7 @@ fn attachments_validate_seeds_and_embed_context_in_dispatch() {
             "s",
             "--step",
             "First step",
-            "--json",
+            "--format", "json",
         ],
     );
     fs::create_dir_all(root.join(".seeds")).unwrap();
@@ -625,21 +625,21 @@ fn attachments_validate_seeds_and_embed_context_in_dispatch() {
         ("p", "scion:task-1", "handoff"),
         ("p", "gh_pr:owner/repo#1", "delivers"),
     ] {
-        run(&root, &["attach", id, target, "--role", role, "--json"]);
+        run(&root, &["attach", id, target, "--role", role, "--format", "json"]);
     }
     assert!(
         !output(
             &root,
-            &["attach", "p", "unknown:1", "--role", "tracks", "--json"]
+            &["attach", "p", "unknown:1", "--role", "tracks", "--format", "json"]
         )
         .status
         .success()
     );
     assert_eq!(
-        run(&root, &["validate", "--check-seeds", "--json"])["valid"],
+        run(&root, &["validate", "--check-seeds", "--format", "json"])["valid"],
         true
     );
-    let brief = run(&root, &["dispatch", "p", "--embed-context", "--json"])["brief"]
+    let brief = run(&root, &["dispatch", "p", "--embed-context", "--format", "json"])["brief"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -657,10 +657,10 @@ fn attachments_validate_seeds_and_embed_context_in_dispatch() {
     }
     run(
         &root,
-        &["attach", "p", "seeds:missing", "--role", "tracks", "--json"],
+        &["attach", "p", "seeds:missing", "--role", "tracks", "--format", "json"],
     );
     assert_eq!(
-        run(&root, &["validate", "--check-seeds", "--json"])["valid"],
+        run(&root, &["validate", "--check-seeds", "--format", "json"])["valid"],
         false
     );
     let _ = fs::remove_dir_all(root);
@@ -669,7 +669,7 @@ fn attachments_validate_seeds_and_embed_context_in_dispatch() {
 #[test]
 fn verification_marks_commands_that_modify_content_stale() {
     let root = project("mutating-command");
-    run(&root, &["init", "--json"]);
+    run(&root, &["init", "--format", "json"]);
     fs::write(root.join("source"), "before").unwrap();
     run(
         &root,
@@ -681,16 +681,16 @@ fn verification_marks_commands_that_modify_content_stale() {
             "Mutator",
             "--acceptance",
             "cmd: echo after > source",
-            "--json",
+            "--format", "json",
         ],
     );
-    run(&root, &["spec", "start", "s", "--json"]);
-    let receipt = run(&root, &["verify", "s", "--json"]);
+    run(&root, &["spec", "start", "s", "--format", "json"]);
+    let receipt = run(&root, &["verify", "s", "--format", "json"]);
     assert_eq!(receipt["status"], "stale");
     fs::write(root.join("source"), "before").unwrap();
     let result = output(
         &root,
-        &["spec", "complete", "s", "--summary", "done", "--json"],
+        &["spec", "complete", "s", "--summary", "done", "--format", "json"],
     );
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stdout).contains("stale"));
@@ -708,7 +708,7 @@ fn receipts_bind_git_commit_and_migrate_existing_ignore_file() {
             .unwrap()
             .success()
     );
-    run(&root, &["init", "--json"]);
+    run(&root, &["init", "--format", "json"]);
     fs::write(
         root.join(".espalier/.gitignore"),
         "*\n!specs.jsonl\n!plans.jsonl\n!docs/\n!docs/**\n",
@@ -749,11 +749,11 @@ fn receipts_bind_git_commit_and_migrate_existing_ignore_file() {
             "Git spec",
             "--acceptance",
             "cmd: true",
-            "--json",
+            "--format", "json",
         ],
     );
-    run(&root, &["spec", "start", "s", "--json"]);
-    let receipt = run(&root, &["verify", "s", "--json"]);
+    run(&root, &["spec", "start", "s", "--format", "json"]);
+    let receipt = run(&root, &["verify", "s", "--format", "json"]);
     assert!(
         receipt["receipts"][0]["commit"]
             .as_str()
@@ -761,7 +761,7 @@ fn receipts_bind_git_commit_and_migrate_existing_ignore_file() {
     );
     run(
         &root,
-        &["attach", "s", "seeds:sd-1", "--role", "tracks", "--json"],
+        &["attach", "s", "seeds:sd-1", "--role", "tracks", "--format", "json"],
     );
     let ignore = fs::read_to_string(root.join(".espalier/.gitignore")).unwrap();
     assert!(ignore.lines().any(|line| line == "!receipts.jsonl"));
@@ -785,7 +785,7 @@ fn receipts_bind_git_commit_and_migrate_existing_ignore_file() {
     );
     let result = output(
         &root,
-        &["spec", "complete", "s", "--summary", "done", "--json"],
+        &["spec", "complete", "s", "--summary", "done", "--format", "json"],
     );
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stdout).contains("stale"));
