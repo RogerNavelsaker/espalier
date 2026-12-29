@@ -419,3 +419,375 @@ fn legacy_markdown_and_blank_lines_remain_readable() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn verification_receipts_guard_completion_and_detect_content_changes() {
+    let root = project("receipts");
+    run(&root, &["init", "--json"]);
+    fs::write(root.join("source.txt"), "first").unwrap();
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Test",
+            "--acceptance",
+            "cmd: test -f source.txt",
+            "--json",
+        ],
+    );
+    run(&root, &["spec", "start", "s", "--json"]);
+    assert!(
+        !output(
+            &root,
+            &["spec", "complete", "s", "--summary", "done", "--json"]
+        )
+        .status
+        .success()
+    );
+    let verified = run(&root, &["verify", "s", "--json"]);
+    assert_eq!(verified["status"], "pass");
+    assert_eq!(verified["receipts"][0]["exit_code"], 0);
+    assert!(verified["receipts"][0]["timestamp"].is_string());
+    fs::write(root.join("source.txt"), "changed").unwrap();
+    let stale = output(
+        &root,
+        &["spec", "complete", "s", "--summary", "done", "--json"],
+    );
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stdout).contains("stale"));
+    run(&root, &["verify", "s", "--json"]);
+    run(
+        &root,
+        &["spec", "complete", "s", "--summary", "done", "--json"],
+    );
+
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "bad",
+            "--title",
+            "Bad",
+            "--acceptance",
+            "cmd: exit 7",
+            "--json",
+        ],
+    );
+    run(&root, &["spec", "start", "bad", "--json"]);
+    let failed = run(&root, &["verify", "bad", "--json"]);
+    assert_eq!(failed["status"], "fail");
+    assert_eq!(failed["receipts"][0]["exit_code"], 7);
+    assert!(
+        !output(
+            &root,
+            &[
+                "spec",
+                "update",
+                "bad",
+                "--status",
+                "done",
+                "--summary",
+                "bypass",
+                "--json"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !output(
+            &root,
+            &["spec", "complete", "bad", "--summary", "done", "--json"]
+        )
+        .status
+        .success()
+    );
+    run(
+        &root,
+        &[
+            "spec",
+            "complete",
+            "bad",
+            "--summary",
+            "done",
+            "--force",
+            "--json",
+        ],
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn linked_plan_verification_and_force() {
+    let root = project("plan-receipts");
+    run(&root, &["init", "--json"]);
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Spec",
+            "--acceptance",
+            "cmd: false",
+            "--json",
+        ],
+    );
+    run(
+        &root,
+        &[
+            "plan", "create", "p", "--title", "Plan", "--spec", "s", "--json",
+        ],
+    );
+    run(&root, &["plan", "start", "p", "--json"]);
+    assert_eq!(run(&root, &["verify", "p", "--json"])["status"], "fail");
+    assert!(
+        !output(
+            &root,
+            &["plan", "complete", "p", "--summary", "done", "--json"]
+        )
+        .status
+        .success()
+    );
+    run(
+        &root,
+        &[
+            "plan",
+            "complete",
+            "p",
+            "--summary",
+            "done",
+            "--force",
+            "--json",
+        ],
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn attachments_validate_seeds_and_embed_context_in_dispatch() {
+    let root = project("binder");
+    run(&root, &["init", "--json"]);
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Spec",
+            "--objective",
+            "Goal text",
+            "--constraint",
+            "Do not break data",
+            "--acceptance",
+            "cmd: true",
+            "--json",
+        ],
+    );
+    run(
+        &root,
+        &[
+            "plan",
+            "create",
+            "p",
+            "--title",
+            "Plan",
+            "--spec",
+            "s",
+            "--step",
+            "First step",
+            "--json",
+        ],
+    );
+    fs::create_dir_all(root.join(".seeds")).unwrap();
+    fs::write(root.join(".seeds/issues.jsonl"), "{\"id\":\"sd-1\"}\n").unwrap();
+    fs::create_dir_all(root.join(".mulch/expertise")).unwrap();
+    fs::write(
+        root.join(".mulch/expertise/dev.jsonl"),
+        "{\"id\":\"mx-1\",\"content\":\"Local knowledge\"}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".scion")).unwrap();
+    fs::write(
+        root.join(".scion/handoffs.jsonl"),
+        "{\"id\":\"task-1\",\"summary\":\"Handoff context\"}\n",
+    )
+    .unwrap();
+    for (id, target, role) in [
+        ("p", "seeds:sd-1", "tracks"),
+        ("s", "mulch:mx-1", "informs"),
+        ("p", "scion:task-1", "handoff"),
+        ("p", "gh_pr:owner/repo#1", "delivers"),
+    ] {
+        run(&root, &["attach", id, target, "--role", role, "--json"]);
+    }
+    assert!(
+        !output(
+            &root,
+            &["attach", "p", "unknown:1", "--role", "tracks", "--json"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        run(&root, &["validate", "--check-seeds", "--json"])["valid"],
+        true
+    );
+    let brief = run(&root, &["dispatch", "p", "--embed-context", "--json"])["brief"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for text in [
+        "# Goal",
+        "# Steps",
+        "# Machine-Checkable Acceptance",
+        "# Red Lines",
+        "First step",
+        "cmd: true",
+        "Local knowledge",
+        "Handoff context",
+    ] {
+        assert!(brief.contains(text), "missing {text}: {brief}");
+    }
+    run(
+        &root,
+        &["attach", "p", "seeds:missing", "--role", "tracks", "--json"],
+    );
+    assert_eq!(
+        run(&root, &["validate", "--check-seeds", "--json"])["valid"],
+        false
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn verification_marks_commands_that_modify_content_stale() {
+    let root = project("mutating-command");
+    run(&root, &["init", "--json"]);
+    fs::write(root.join("source"), "before").unwrap();
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Mutator",
+            "--acceptance",
+            "cmd: echo after > source",
+            "--json",
+        ],
+    );
+    run(&root, &["spec", "start", "s", "--json"]);
+    let receipt = run(&root, &["verify", "s", "--json"]);
+    assert_eq!(receipt["status"], "stale");
+    fs::write(root.join("source"), "before").unwrap();
+    let result = output(
+        &root,
+        &["spec", "complete", "s", "--summary", "done", "--json"],
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("stale"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn receipts_bind_git_commit_and_migrate_existing_ignore_file() {
+    let root = project("git-receipt");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    run(&root, &["init", "--json"]);
+    fs::write(
+        root.join(".espalier/.gitignore"),
+        "*\n!specs.jsonl\n!plans.jsonl\n!docs/\n!docs/**\n",
+    )
+    .unwrap();
+    fs::write(root.join("source"), "content").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "source"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "initial"
+            ])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Git spec",
+            "--acceptance",
+            "cmd: true",
+            "--json",
+        ],
+    );
+    run(&root, &["spec", "start", "s", "--json"]);
+    let receipt = run(&root, &["verify", "s", "--json"]);
+    assert!(
+        receipt["receipts"][0]["commit"]
+            .as_str()
+            .is_some_and(|s| s.len() == 40)
+    );
+    run(
+        &root,
+        &["attach", "s", "seeds:sd-1", "--role", "tracks", "--json"],
+    );
+    let ignore = fs::read_to_string(root.join(".espalier/.gitignore")).unwrap();
+    assert!(ignore.lines().any(|line| line == "!receipts.jsonl"));
+    assert!(ignore.lines().any(|line| line == "!attachments.jsonl"));
+    assert!(
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "next"
+            ])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = output(
+        &root,
+        &["spec", "complete", "s", "--summary", "done", "--json"],
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("stale"));
+    let _ = fs::remove_dir_all(root);
+}
