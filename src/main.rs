@@ -1,3 +1,5 @@
+mod features;
+
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use rhizome::{
@@ -33,7 +35,24 @@ enum Command {
     Completions {
         shell: String,
     },
-    Validate,
+    Validate {
+        #[arg(long)]
+        check_seeds: bool,
+    },
+    Verify {
+        id: String,
+    },
+    Attach {
+        id: String,
+        target: String,
+        #[arg(long, value_enum)]
+        role: features::Role,
+    },
+    Dispatch {
+        id: String,
+        #[arg(long)]
+        embed_context: bool,
+    },
     Spec {
         #[command(subcommand)]
         command: SpecCommand,
@@ -110,6 +129,8 @@ enum SpecCommand {
         id: String,
         #[arg(long)]
         summary: String,
+        #[arg(long)]
+        force: bool,
     },
     Resume {
         id: String,
@@ -168,6 +189,8 @@ enum PlanCommand {
         id: String,
         #[arg(long)]
         summary: String,
+        #[arg(long)]
+        force: bool,
     },
     Resume {
         id: String,
@@ -241,6 +264,7 @@ enum ArtifactCommand {
         id: String,
         #[arg(long)]
         summary: String,
+        force: bool,
     },
     Block {
         id: String,
@@ -306,7 +330,7 @@ impl From<SpecCommand> for ArtifactCommand {
             SpecCommand::Show { id } => Self::Show { id },
             SpecCommand::Start { id } => Self::Start { id },
             SpecCommand::Resume { id } => Self::Resume { id },
-            SpecCommand::Complete { id, summary } => Self::Complete { id, summary },
+            SpecCommand::Complete { id, summary, force } => Self::Complete { id, summary, force },
         }
     }
 }
@@ -358,7 +382,7 @@ impl From<PlanCommand> for ArtifactCommand {
             PlanCommand::Show { id } => Self::Show { id },
             PlanCommand::Start { id } => Self::Start { id },
             PlanCommand::Resume { id } => Self::Resume { id },
-            PlanCommand::Complete { id, summary } => Self::Complete { id, summary },
+            PlanCommand::Complete { id, summary, force } => Self::Complete { id, summary, force },
         }
     }
 }
@@ -470,7 +494,7 @@ impl Store {
         )?;
         write_if_absent(
             &self.dir().join(".gitignore"),
-            "*\n!README.md\n!.gitignore\n!specs.jsonl\n!plans.jsonl\n!events.jsonl\n!docs/\n!docs/**\n!templates/\n!templates/**\n",
+            "*\n!README.md\n!.gitignore\n!specs.jsonl\n!plans.jsonl\n!events.jsonl\n!receipts.jsonl\n!attachments.jsonl\n!docs/\n!docs/**\n!templates/\n!templates/**\n",
         )?;
         let ignore = self.dir().join(".gitignore");
         let mut contents = fs::read_to_string(&ignore)?;
@@ -478,6 +502,13 @@ impl Store {
             contents.push_str("\n!events.jsonl\n");
             jsonl::atomic_write(&ignore, contents.as_bytes())?;
         }
+        for name in ["receipts.jsonl", "attachments.jsonl"] {
+            let entry = format!("!{name}");
+            if !contents.lines().any(|line| line == entry) {
+                contents.push_str(&format!("\n{entry}\n"));
+            }
+        }
+        jsonl::atomic_write(&ignore, contents.as_bytes())?;
         write_if_absent(&self.path(Kind::Spec, ""), "")?;
         write_if_absent(&self.path(Kind::Plan, ""), "")?;
         Ok(())
@@ -731,8 +762,12 @@ impl Store {
         id: &str,
         status: Status,
         summary: Option<String>,
+        force: bool,
     ) -> Result<serde_json::Value> {
         let _lock = self.lock()?;
+        if status == Status::Done && !force {
+            features::guard(self, kind, id)?;
+        }
         match kind {
             Kind::Spec => {
                 let mut record = self.read_spec(id)?;
@@ -965,7 +1000,10 @@ async fn main() {
                 print!("{}", String::from_utf8(output)?);
                 Ok(serde_json::Value::Null)
             }
-            Command::Validate => { let problems = store.validate()?; Ok(serde_json::json!({"valid":problems.is_empty(),"problems":problems})) }
+            Command::Validate { check_seeds } => { let mut problems = store.validate()?; if check_seeds { problems.extend(features::check_seeds(&store)?); } Ok(serde_json::json!({"valid":problems.is_empty(),"problems":problems})) }
+            Command::Verify { id } => features::verify(&store, &id),
+            Command::Attach { id, target, role } => features::attach(&store, &id, &target, role),
+            Command::Dispatch { id, embed_context } => features::dispatch(&store, &id, embed_context),
             Command::Event { command: EventCommand::List } => { let events = store.events()?; Ok(serde_json::json!({"events": events, "count":events.len()})) }
             Command::Timeline { id } => { let events: Vec<_> = store.events()?.into_iter().filter(|e| id.as_ref().is_none_or(|id| e["id"] == *id)).collect(); Ok(serde_json::json!({"events":events,"count":events.len()})) }
             Command::Audit | Command::Ready | Command::Search { .. } | Command::Stats | Command::Prime => {
@@ -1005,6 +1043,7 @@ async fn main() {
                     }
                     ArtifactCommand::Update { id, title, seed, spec, status, objective, summary, constraints, acceptance, references, steps } => {
                         let _lock = store.lock()?;
+                        if status == Some(Status::Done) && (!acceptance.is_empty() || spec.is_some()) { bail!("update acceptance or spec before completing the artifact"); }
                         let value = match kind {
                             Kind::Spec => {
                                 if status == Some(Status::Blocked) { bail!("spec status must be draft, active, or done"); }
@@ -1012,6 +1051,7 @@ async fn main() {
                                 if let Some(value) = title { record.title = value; }
                                 if seed.is_some() { record.seed = seed; }
                                 if let Some(value) = status {
+                                    if value == Status::Done && features::has_commands(&store, kind, &id)? { bail!("use complete to finish an artifact with machine-checkable acceptance"); }
                                     store.check_transition(kind, &id, record.status, value, summary.as_deref())?;
                                     record.status = value;
                                     if value == Status::Done { record.completed_at = Some(timestamp()); record.completion_summary = summary.clone(); }
@@ -1033,6 +1073,7 @@ async fn main() {
                                 if spec.is_some() { record.spec = spec; }
                                 if let Some(value) = status {
                                     if value == Status::Blocked { bail!("use plan block --reason to block a plan"); }
+                                    if value == Status::Done && features::has_commands(&store, kind, &id)? { bail!("use complete to finish an artifact with machine-checkable acceptance"); }
                                     store.check_transition(kind, &id, record.status, value, summary.as_deref())?;
                                     record.status = value;
                                     record.block_reason = None;
@@ -1047,10 +1088,10 @@ async fn main() {
                     }
                     ArtifactCommand::Show { id } => { let value = match kind { Kind::Spec => serde_json::to_value(store.read_spec(&id)?)?, Kind::Plan => serde_json::to_value(store.read_plan(&id)?)? }; Ok(serde_json::json!({if is_spec {"spec"} else {"plan"}:value})) }
                     ArtifactCommand::List { status, seed, spec } => { let records = store.list(kind, status, seed.as_deref(), spec.as_deref()).await?; let key = if is_spec { "specs" } else { "plans" }; Ok(serde_json::json!({key:records,"count":records.len(),"filters":{"status":status,"seed":seed,"spec":spec}})) }
-                    ArtifactCommand::Start { id } => { let value = store.transition(kind, &id, Status::Active, None)?; Ok(serde_json::json!({if is_spec {"spec"} else {"plan"}:value})) }
-                    ArtifactCommand::Complete { id, summary } => { let value = store.transition(kind, &id, Status::Done, Some(summary))?; Ok(serde_json::json!({if is_spec {"spec"} else {"plan"}:value})) }
-                    ArtifactCommand::Block { id, reason } => { if is_spec { bail!("specs cannot be blocked"); } let value = store.transition(kind, &id, Status::Blocked, Some(reason))?; Ok(serde_json::json!({"plan":value})) }
-                    ArtifactCommand::Resume { id } => { let value = store.transition(kind, &id, Status::Active, None)?; Ok(serde_json::json!({if is_spec {"spec"} else {"plan"}:value})) }
+                    ArtifactCommand::Start { id } => { let value = store.transition(kind, &id, Status::Active, None, false)?; Ok(serde_json::json!({if is_spec {"spec"} else {"plan"}:value})) }
+                    ArtifactCommand::Complete { id, summary, force } => { let value = store.transition(kind, &id, Status::Done, Some(summary), force)?; Ok(serde_json::json!({if is_spec {"spec"} else {"plan"}:value})) }
+                    ArtifactCommand::Block { id, reason } => { if is_spec { bail!("specs cannot be blocked"); } let value = store.transition(kind, &id, Status::Blocked, Some(reason), false)?; Ok(serde_json::json!({"plan":value})) }
+                    ArtifactCommand::Resume { id } => { let value = store.transition(kind, &id, Status::Active, None, false)?; Ok(serde_json::json!({if is_spec {"spec"} else {"plan"}:value})) }
                 }
             }
         }
@@ -1074,6 +1115,9 @@ async fn main() {
             } else {
                 println!("{value}");
             }
+        }
+        Ok(data) if command_name == "dispatch" => {
+            println!("{}", data["brief"].as_str().unwrap_or_default());
         }
         Ok(data) => {
             let rows = data
@@ -1127,7 +1171,10 @@ async fn main() {
 fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Init => "init",
-        Command::Validate => "validate",
+        Command::Validate { .. } => "validate",
+        Command::Verify { .. } => "verify",
+        Command::Attach { .. } => "attach",
+        Command::Dispatch { .. } => "dispatch",
         Command::Doctor => "doctor",
         Command::Completions { .. } => "completions",
         Command::Event { .. } => "event list",
@@ -1193,10 +1240,16 @@ mod tests {
         );
         assert!(store.dir().join("index.db").exists());
         store
-            .transition(Kind::Spec, "test-spec", Status::Active, None)
+            .transition(Kind::Spec, "test-spec", Status::Active, None, false)
             .unwrap();
         let completed = store
-            .transition(Kind::Spec, "test-spec", Status::Done, Some("Done".into()))
+            .transition(
+                Kind::Spec,
+                "test-spec",
+                Status::Done,
+                Some("Done".into()),
+                false,
+            )
             .unwrap();
         assert_eq!(completed["status"], "done");
         let _ = fs::remove_dir_all(root);
