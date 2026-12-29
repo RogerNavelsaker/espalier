@@ -4,7 +4,7 @@ Espalier is a standalone Git-native tool for managing specifications and plans. 
 
 ## Storage format
 
-Specs and plans are stored in `.espalier/specs.jsonl` and `.espalier/plans.jsonl`; associated Markdown documents live under `.espalier/docs/`. Record fields use a camelCase JSON contract (`createdAt`, `updatedAt`, `completedAt`, `completionSummary`); spec statuses are `draft`, `active`, and `done`, and plan statuses also include `blocked`. The derived Turso index is stored at `.espalier/index.db`.
+Specs and plans are stored in `.espalier/specs.jsonl` and `.espalier/plans.jsonl`; associated Markdown documents live under `.espalier/docs/specs/` and `.espalier/docs/plans/`. Legacy documents under `.espalier/docs/` remain readable. IDs must contain only ASCII letters, digits, hyphens, and underscores. Changes append to the tracked `.espalier/events.jsonl`. Record fields use a camelCase JSON contract (`createdAt`, `updatedAt`, `completedAt`, `completionSummary`); spec statuses are `draft`, `active`, and `done`, and plan statuses also include `blocked`. The derived Turso index is stored at `.espalier/index.db`.
 
 ## Commands
 
@@ -18,3 +18,5 @@ espalier plan start auth-refresh-v1
 ```
 
 `--json` and `--robot` return a single JSON result object on stdout.
+
+`event list` shows recorded changes, and `timeline [id]` filters them by artifact ID. `audit` reports blocked plans, plans referencing missing specs, and active artifacts unchanged for 30 days. `ready` lists draft and active plans. `search QUERY` searches artifact content, `stats` summarizes counts, and `prime` returns specs and plans for context. `completions SHELL` prints a shell script even when an output format is specified.

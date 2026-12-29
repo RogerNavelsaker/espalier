@@ -4,12 +4,13 @@ use rhizome::{
     index::{self, Source, SourceRecord},
     jsonl,
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputMode},
+    output::{Envelope, ExitCode, OutputArgs, OutputMode},
     ui::{self, DiagnosticLevel, Style},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,14 +18,10 @@ use std::{
 const INDEX_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Parser)]
-#[command(name = "espalier", about = "Git-native specs and plans CLI")]
+#[command(name = "espalier", version, about = "Git-native specs and plans CLI")]
 struct Cli {
-    #[arg(long, global = true, conflicts_with = "json")]
-    robot: bool,
-    #[arg(long, global = true)]
-    json: bool,
-    #[arg(long, global = true, value_parser = ["human", "json", "robot", "toon"])]
-    format: Option<String>,
+    #[command(flatten)]
+    output: OutputArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -39,14 +36,147 @@ enum Command {
     Validate,
     Spec {
         #[command(subcommand)]
-        command: ArtifactCommand,
+        command: SpecCommand,
     },
     Plan {
         #[command(subcommand)]
-        command: ArtifactCommand,
+        command: PlanCommand,
+    },
+    Event {
+        #[command(subcommand)]
+        command: EventCommand,
+    },
+    Audit,
+    Ready,
+    Search {
+        query: String,
+    },
+    Stats,
+    Prime,
+    Timeline {
+        id: Option<String>,
     },
 }
 
+#[derive(Subcommand)]
+enum SpecCommand {
+    Create {
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        seed: Option<String>,
+        #[arg(long)]
+        objective: Option<String>,
+        #[arg(long = "constraint")]
+        constraints: Vec<String>,
+        #[arg(long = "acceptance")]
+        acceptance: Vec<String>,
+        #[arg(long = "reference")]
+        references: Vec<String>,
+    },
+    Update {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        seed: Option<String>,
+        #[arg(long, value_enum)]
+        status: Option<Status>,
+        #[arg(long)]
+        objective: Option<String>,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long = "constraint")]
+        constraints: Vec<String>,
+        #[arg(long = "acceptance")]
+        acceptance: Vec<String>,
+        #[arg(long = "reference")]
+        references: Vec<String>,
+    },
+    List {
+        #[arg(long, value_enum)]
+        status: Option<Status>,
+        #[arg(long)]
+        seed: Option<String>,
+    },
+    Show {
+        id: String,
+    },
+    Start {
+        id: String,
+    },
+    Complete {
+        id: String,
+        #[arg(long)]
+        summary: String,
+    },
+    Resume {
+        id: String,
+    },
+}
+#[derive(Subcommand)]
+enum PlanCommand {
+    Create {
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        seed: Option<String>,
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long = "step")]
+        steps: Vec<String>,
+    },
+    Update {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        seed: Option<String>,
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(long, value_enum)]
+        status: Option<Status>,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long = "step")]
+        steps: Vec<String>,
+    },
+    List {
+        #[arg(long, value_enum)]
+        status: Option<Status>,
+        #[arg(long)]
+        seed: Option<String>,
+        #[arg(long)]
+        spec: Option<String>,
+    },
+    Block {
+        id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    Show {
+        id: String,
+    },
+    Start {
+        id: String,
+    },
+    Complete {
+        id: String,
+        #[arg(long)]
+        summary: String,
+    },
+    Resume {
+        id: String,
+    },
+}
+#[derive(Subcommand)]
+enum EventCommand {
+    List,
+}
 #[derive(Subcommand)]
 enum ArtifactCommand {
     Create {
@@ -122,6 +252,116 @@ enum ArtifactCommand {
     },
 }
 
+impl From<SpecCommand> for ArtifactCommand {
+    fn from(c: SpecCommand) -> Self {
+        match c {
+            SpecCommand::Create {
+                id,
+                title,
+                seed,
+                objective,
+                constraints,
+                acceptance,
+                references,
+            } => Self::Create {
+                id,
+                title,
+                seed,
+                objective,
+                constraints,
+                acceptance,
+                references,
+                spec: None,
+                summary: None,
+                steps: vec![],
+            },
+            SpecCommand::Update {
+                id,
+                title,
+                seed,
+                status,
+                objective,
+                summary,
+                constraints,
+                acceptance,
+                references,
+            } => Self::Update {
+                id,
+                title,
+                seed,
+                status,
+                objective,
+                summary,
+                constraints,
+                acceptance,
+                references,
+                spec: None,
+                steps: vec![],
+            },
+            SpecCommand::List { status, seed } => Self::List {
+                status,
+                seed,
+                spec: None,
+            },
+            SpecCommand::Show { id } => Self::Show { id },
+            SpecCommand::Start { id } => Self::Start { id },
+            SpecCommand::Resume { id } => Self::Resume { id },
+            SpecCommand::Complete { id, summary } => Self::Complete { id, summary },
+        }
+    }
+}
+impl From<PlanCommand> for ArtifactCommand {
+    fn from(c: PlanCommand) -> Self {
+        match c {
+            PlanCommand::Create {
+                id,
+                title,
+                seed,
+                spec,
+                summary,
+                steps,
+            } => Self::Create {
+                id,
+                title,
+                seed,
+                spec,
+                summary,
+                steps,
+                objective: None,
+                constraints: vec![],
+                acceptance: vec![],
+                references: vec![],
+            },
+            PlanCommand::Update {
+                id,
+                title,
+                seed,
+                spec,
+                status,
+                summary,
+                steps,
+            } => Self::Update {
+                id,
+                title,
+                seed,
+                spec,
+                status,
+                summary,
+                steps,
+                objective: None,
+                constraints: vec![],
+                acceptance: vec![],
+                references: vec![],
+            },
+            PlanCommand::List { status, seed, spec } => Self::List { status, seed, spec },
+            PlanCommand::Block { id, reason } => Self::Block { id, reason },
+            PlanCommand::Show { id } => Self::Show { id },
+            PlanCommand::Start { id } => Self::Start { id },
+            PlanCommand::Resume { id } => Self::Resume { id },
+            PlanCommand::Complete { id, summary } => Self::Complete { id, summary },
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 enum Status {
@@ -167,6 +407,8 @@ struct Plan {
     completed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     completion_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_reason: Option<String>,
     summary: String,
     steps: Vec<String>,
 }
@@ -188,10 +430,27 @@ impl Store {
         self.root.join(".espalier")
     }
     fn path(&self, kind: Kind, _id: &str) -> PathBuf {
-        self.dir().join(match kind { Kind::Spec => "specs.jsonl", Kind::Plan => "plans.jsonl" })
+        self.dir().join(match kind {
+            Kind::Spec => "specs.jsonl",
+            Kind::Plan => "plans.jsonl",
+        })
     }
-    fn body_path(&self, id: &str) -> PathBuf {
-        self.dir().join("docs").join(format!("{id}.md"))
+    fn body_path(&self, kind: Kind, id: &str) -> PathBuf {
+        self.dir()
+            .join("docs")
+            .join(match kind {
+                Kind::Spec => "specs",
+                Kind::Plan => "plans",
+            })
+            .join(format!("{id}.md"))
+    }
+    fn existing_body(&self, kind: Kind, id: &str) -> PathBuf {
+        let path = self.body_path(kind, id);
+        if path.exists() {
+            path
+        } else {
+            self.dir().join("docs").join(format!("{id}.md"))
+        }
     }
     fn lock(&self) -> Result<FileLock> {
         Ok(FileLock::acquire(
@@ -201,7 +460,7 @@ impl Store {
         )?)
     }
     fn init(&self) -> Result<()> {
-        for directory in ["docs", "templates", "locks"] {
+        for directory in ["docs/specs", "docs/plans", "templates", "locks"] {
             fs::create_dir_all(self.dir().join(directory))?;
         }
         write_if_absent(&self.dir().join("events.jsonl"), "")?;
@@ -211,8 +470,14 @@ impl Store {
         )?;
         write_if_absent(
             &self.dir().join(".gitignore"),
-            "*\n!README.md\n!.gitignore\n!specs.jsonl\n!plans.jsonl\n!docs/\n!docs/**\n!templates/\n!templates/**\n",
+            "*\n!README.md\n!.gitignore\n!specs.jsonl\n!plans.jsonl\n!events.jsonl\n!docs/\n!docs/**\n!templates/\n!templates/**\n",
         )?;
+        let ignore = self.dir().join(".gitignore");
+        let mut contents = fs::read_to_string(&ignore)?;
+        if !contents.lines().any(|line| line == "!events.jsonl") {
+            contents.push_str("\n!events.jsonl\n");
+            jsonl::atomic_write(&ignore, contents.as_bytes())?;
+        }
         write_if_absent(&self.path(Kind::Spec, ""), "")?;
         write_if_absent(&self.path(Kind::Plan, ""), "")?;
         Ok(())
@@ -224,30 +489,79 @@ impl Store {
         self.read(Kind::Plan, id)
     }
     fn read<T: for<'de> Deserialize<'de> + Serialize>(&self, kind: Kind, id: &str) -> Result<T> {
+        validate_id(id)?;
         let text = fs::read_to_string(self.path(kind, id))?;
-        for line in text.lines() {
-            let mut value: serde_json::Value = serde_json::from_str(line).with_context(|| format!("corrupt {} JSONL", kind_name(kind)))?;
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let mut value: serde_json::Value = serde_json::from_str(line)
+                .with_context(|| format!("corrupt {} JSONL", kind_name(kind)))?;
             if value["id"] == id {
-                let body = fs::read_to_string(self.body_path(id)).with_context(|| format!("{} '{}' is missing Markdown body", kind_name(kind), id))?;
-                let content = body.lines().skip(1).collect::<Vec<_>>().join("\n").trim().to_owned();
-                value[if matches!(kind, Kind::Spec) { "objective" } else { "summary" }] = content.into();
+                let body = fs::read_to_string(self.existing_body(kind, id)).with_context(|| {
+                    format!("{} '{}' is missing Markdown body", kind_name(kind), id)
+                })?;
+                let header = format!("# {}", value["title"].as_str().unwrap_or(id));
+                let content = body
+                    .split_once('\n')
+                    .filter(|(first, _)| *first == header)
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&body)
+                    .trim()
+                    .to_owned();
+                value[if matches!(kind, Kind::Spec) {
+                    "objective"
+                } else {
+                    "summary"
+                }] = content.into();
                 return Ok(serde_json::from_value(value)?);
             }
         }
         bail!("{} '{}' not found", kind_name(kind), id)
     }
     fn write<T: Serialize>(&self, kind: Kind, id: &str, value: &T) -> Result<()> {
-        fs::create_dir_all(self.dir().join("docs"))?;
+        validate_id(id)?;
+        fs::create_dir_all(self.body_path(kind, id).parent().unwrap())?;
         let path = self.path(kind, id);
-        let mut records = fs::read_to_string(&path).unwrap_or_default().lines().filter(|line| !line.trim().is_empty()).map(serde_json::from_str::<serde_json::Value>).collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut records = fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         records.retain(|record| record["id"] != id);
         let mut metadata = serde_json::to_value(value)?;
-        let body = metadata.as_object_mut().unwrap().remove(if matches!(kind, Kind::Spec) { "objective" } else { "summary" }).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+        let body = metadata
+            .as_object_mut()
+            .unwrap()
+            .remove(if matches!(kind, Kind::Spec) {
+                "objective"
+            } else {
+                "summary"
+            })
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
         records.push(metadata);
         records.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-        let lines = records.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n") + "\n";
+        let lines = records
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
         jsonl::atomic_write(path, lines.as_bytes())?;
-        jsonl::atomic_write(self.body_path(id), format!("# {}\n\n{}\n", serde_json::to_value(value)?["title"].as_str().unwrap_or(id), body).as_bytes())?;
+        jsonl::atomic_write(
+            self.body_path(kind, id),
+            format!(
+                "# {}\n\n{}\n",
+                serde_json::to_value(value)?["title"].as_str().unwrap_or(id),
+                body
+            )
+            .as_bytes(),
+        )?;
+        let event = serde_json::json!({"timestamp":timestamp(),"kind":kind_name(kind),"id":id,"status":serde_json::to_value(value)?["status"]});
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir().join("events.jsonl"))?;
+        writeln!(file, "{event}")?;
         Ok(())
     }
     fn validate(&self) -> Result<Vec<String>> {
@@ -255,16 +569,35 @@ impl Store {
         let mut expected = std::collections::BTreeSet::new();
         for kind in [Kind::Spec, Kind::Plan] {
             let path = self.path(kind, "");
-            if !path.exists() { problems.push(format!("missing {}", path.display())); continue; }
-            for line in fs::read_to_string(path)?.lines().filter(|line| !line.trim().is_empty()) {
+            if !path.exists() {
+                problems.push(format!("missing {}", path.display()));
+                continue;
+            }
+            for line in fs::read_to_string(path)?
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+            {
                 let value: serde_json::Value = serde_json::from_str(line)?;
                 let id = value["id"].as_str().unwrap_or_default();
-                expected.insert(format!("{id}.md"));
-                if !self.body_path(id).is_file() { problems.push(format!("missing Markdown body for {id}")); }
+                validate_id(id)?;
+                expected.insert(self.existing_body(kind, id));
+                if !self.existing_body(kind, id).is_file() {
+                    problems.push(format!("missing Markdown body for {id}"));
+                }
             }
         }
-        let docs = self.dir().join("docs");
-        if docs.exists() { for entry in fs::read_dir(docs)? { let path = entry?.path(); if path.extension().is_some_and(|ext| ext == "md") && !expected.contains(&path.file_name().unwrap().to_string_lossy().to_string()) { problems.push(format!("orphan Markdown body {}", path.display())); } } }
+        for sub in ["", "specs", "plans"] {
+            let docs = self.dir().join("docs").join(sub);
+            if docs.exists() {
+                for entry in fs::read_dir(docs)? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "md") && !expected.contains(&path)
+                    {
+                        problems.push(format!("orphan Markdown body {}", path.display()));
+                    }
+                }
+            }
+        }
         Ok(problems)
     }
     async fn list(
@@ -283,17 +616,28 @@ impl Store {
             .collect::<Vec<_>>();
         files.sort();
         let mut records = Vec::new();
-        for path in files.into_iter().filter(|path| *path == self.path(kind, "")) {
-          for line in fs::read_to_string(path)?.lines().filter(|line| !line.trim().is_empty()) {
-            let value: serde_json::Value = serde_json::from_str(line)?;
-            if status.is_some_and(|s| value["status"] != s.to_string())
-                || seed.is_some_and(|s| value["seed"] != s)
-                || spec.is_some_and(|s| value["spec"] != s)
+        for path in files
+            .into_iter()
+            .filter(|path| *path == self.path(kind, ""))
+        {
+            for line in fs::read_to_string(path)?
+                .lines()
+                .filter(|line| !line.trim().is_empty())
             {
-                continue;
+                let value: serde_json::Value = serde_json::from_str(line)?;
+                if status.is_some_and(|s| value["status"] != s.to_string())
+                    || seed.is_some_and(|s| value["seed"] != s)
+                    || spec.is_some_and(|s| value["spec"] != s)
+                {
+                    continue;
+                }
+                let id = value["id"].as_str().context("missing id")?;
+                let hydrated = match kind {
+                    Kind::Spec => serde_json::to_value(self.read_spec(id)?)?,
+                    Kind::Plan => serde_json::to_value(self.read_plan(id)?)?,
+                };
+                records.push(hydrated);
             }
-            records.push(value);
-          }
         }
         let source_records = records
             .iter()
@@ -327,6 +671,60 @@ impl Store {
         }
         Ok(indexed)
     }
+    fn check_transition(
+        &self,
+        kind: Kind,
+        id: &str,
+        from: Status,
+        to: Status,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        let allowed = from == to
+            || match kind {
+                Kind::Spec => matches!(
+                    (from, to),
+                    (Status::Draft, Status::Active) | (Status::Active, Status::Done)
+                ),
+                Kind::Plan => matches!(
+                    (from, to),
+                    (Status::Draft, Status::Active | Status::Blocked)
+                        | (Status::Active, Status::Blocked | Status::Done)
+                        | (Status::Blocked, Status::Active | Status::Done)
+                ),
+            };
+        if !allowed {
+            bail!(
+                "{} cannot transition from {} to {}",
+                kind_name(kind),
+                from,
+                to
+            );
+        }
+        if to == Status::Done {
+            if summary.is_none_or(|s| s.trim().is_empty()) {
+                bail!("completing a {} requires --summary", kind_name(kind));
+            }
+            if matches!(kind, Kind::Spec) {
+                for line in fs::read_to_string(self.path(Kind::Plan, ""))?
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                {
+                    let plan: serde_json::Value = serde_json::from_str(line)?;
+                    if plan["spec"] == id && plan["status"] != "done" {
+                        bail!("linked plan '{}' is not done", plan["id"]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn events(&self) -> Result<Vec<serde_json::Value>> {
+        fs::read_to_string(self.dir().join("events.jsonl"))?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| Ok(serde_json::from_str(l)?))
+            .collect()
+    }
     fn transition(
         &self,
         kind: Kind,
@@ -338,6 +736,7 @@ impl Store {
         match kind {
             Kind::Spec => {
                 let mut record = self.read_spec(id)?;
+                self.check_transition(kind, id, record.status, status, summary.as_deref())?;
                 if !matches!(
                     (record.status, status),
                     (Status::Draft, Status::Active) | (Status::Active, Status::Done)
@@ -364,6 +763,12 @@ impl Store {
             }
             Kind::Plan => {
                 let mut record = self.read_plan(id)?;
+                self.check_transition(kind, id, record.status, status, summary.as_deref())?;
+                if status == Status::Blocked
+                    && summary.as_deref().is_none_or(|s| s.trim().is_empty())
+                {
+                    bail!("blocking a plan requires --reason");
+                }
                 if !matches!(
                     (record.status, status),
                     (Status::Draft, Status::Active | Status::Blocked)
@@ -381,6 +786,11 @@ impl Store {
                 {
                     bail!("completing a plan requires --summary");
                 }
+                if status == Status::Blocked {
+                    record.block_reason = summary.clone();
+                } else {
+                    record.block_reason = None;
+                }
                 record.status = status;
                 record.updated_at = timestamp();
                 if status == Status::Done {
@@ -392,6 +802,17 @@ impl Store {
             }
         }
     }
+}
+fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.contains("..")
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("invalid id '{id}': expected a slug");
+    }
+    Ok(())
 }
 fn write_if_absent(path: &Path, contents: &str) -> Result<()> {
     if !path.exists() {
@@ -419,10 +840,22 @@ impl std::fmt::Display for Status {
     }
 }
 fn timestamp() -> String {
-    let secs = SystemTime::now()
+    timestamp_at(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+}
+fn is_stale(value: &str) -> bool {
+    let cutoff = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
+        .as_secs()
+        .saturating_sub(30 * 86400);
+    value < timestamp_at(cutoff).as_str()
+}
+fn timestamp_at(secs: u64) -> String {
     // Stable ISO-8601 UTC timestamp without a host-specific dependency.
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -454,13 +887,52 @@ async fn main() {
             std::process::exit(ExitCode::Usage as i32);
         }
     };
-    let cli = Cli::parse();
-    let mode = match cli.format.as_deref() {
-        Some("toon") => OutputMode::Toon,
-        Some("json") => OutputMode::Json,
-        Some("robot") => OutputMode::Robot,
-        Some("human") => OutputMode::Human,
-        _ => mode,
+    let mut leading = vec![std::env::args().next().unwrap_or_else(|| "espalier".into())];
+    let mut rest = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if matches!(arg.as_str(), "--json" | "--robot" | "--quiet") || arg.starts_with("--format=")
+        {
+            leading.push(arg.clone());
+        } else if arg == "--format" {
+            leading.push(arg.clone());
+            if let Some(value) = it.next() {
+                leading.push(value.clone());
+            }
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    leading.extend(rest);
+    let cli = match Cli::try_parse_from(leading) {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            error.print().ok();
+            return;
+        }
+        Err(error) => {
+            if matches!(
+                mode,
+                OutputMode::Json | OutputMode::Robot | OutputMode::Toon
+            ) {
+                let envelope =
+                    Envelope::<serde_json::Value>::failure("invalid_arguments", error.to_string());
+                println!("{}", envelope.serialize(mode).unwrap_or_default());
+            } else {
+                error.print().ok();
+            }
+            std::process::exit(ExitCode::Usage as i32);
+        }
+    };
+    let mode = if cli.output.json || cli.output.robot || cli.output.format.is_some() {
+        cli.output.resolve()
+    } else {
+        mode
     };
     let command_name = command_name(&cli.command);
     let cwd = std::env::current_dir().unwrap_or_else(|error| {
@@ -490,20 +962,43 @@ async fn main() {
                 };
                 let mut output = Vec::new();
                 rhizome::completions::generate_completions(&mut Cli::command(), shell, &mut output);
-                Ok(serde_json::json!({"script": String::from_utf8(output)?}))
+                print!("{}", String::from_utf8(output)?);
+                Ok(serde_json::Value::Null)
             }
             Command::Validate => { let problems = store.validate()?; Ok(serde_json::json!({"valid":problems.is_empty(),"problems":problems})) }
-            Command::Spec { command } | Command::Plan { command } => {
+            Command::Event { command: EventCommand::List } => { let events = store.events()?; Ok(serde_json::json!({"events": events, "count":events.len()})) }
+            Command::Timeline { id } => { let events: Vec<_> = store.events()?.into_iter().filter(|e| id.as_ref().is_none_or(|id| e["id"] == *id)).collect(); Ok(serde_json::json!({"events":events,"count":events.len()})) }
+            Command::Audit | Command::Ready | Command::Search { .. } | Command::Stats | Command::Prime => {
+                let specs = store.list(Kind::Spec, None, None, None).await?;
+                let plans = store.list(Kind::Plan, None, None, None).await?;
+                match cli.command {
+                    Command::Audit => {
+                        let blocked: Vec<_> = plans.iter().filter(|p| p["status"] == "blocked").cloned().collect();
+                        let orphaned: Vec<_> = plans.iter().filter(|p| p["spec"].as_str().is_some_and(|id| !specs.iter().any(|s| s["id"] == id))).cloned().collect();
+                        let stale: Vec<_> = specs.iter().chain(plans.iter()).filter(|p| p["status"] == "active" && p["updatedAt"].as_str().is_some_and(is_stale)).cloned().collect();
+                        Ok(serde_json::json!({"blocked":blocked,"stale":stale,"orphaned":orphaned}))
+                    }
+                    Command::Ready => { let ready: Vec<_> = plans.into_iter().filter(|p| p["status"] == "draft" || p["status"] == "active").collect(); Ok(serde_json::json!({"plans":ready,"count":ready.len()})) }
+                    Command::Search { query } => { let query = query.to_lowercase(); let items: Vec<_> = specs.into_iter().chain(plans).filter(|p| p.to_string().to_lowercase().contains(&query)).collect(); Ok(serde_json::json!({"results":items,"count":items.len()})) }
+                    Command::Stats => Ok(serde_json::json!({"specs":specs.len(),"plans":plans.len(),"blocked":plans.iter().filter(|p| p["status"] == "blocked").count(),"done":plans.iter().filter(|p| p["status"] == "done").count()})),
+                    Command::Prime => Ok(serde_json::json!({"specs":specs,"plans":plans})),
+                    _ => unreachable!(),
+                }
+            }
+            Command::Spec { .. } | Command::Plan { .. } => {
+                let command: ArtifactCommand = match cli.command { Command::Spec { command } => command.into(), Command::Plan { command } => command.into(), _ => unreachable!() };
                 let is_spec = command_name.starts_with("spec ");
                 let kind = if is_spec { Kind::Spec } else { Kind::Plan };
                 match command {
                     ArtifactCommand::Create { id, title, seed, spec, objective, summary, constraints, acceptance, references, steps } => {
+                        validate_id(&id)?;
                         let _lock = store.lock()?;
+                        if let Some(ref linked) = spec && store.read_spec(linked)?.status == Status::Done { bail!("cannot link a new plan to a completed spec"); }
                         if match kind { Kind::Spec => store.read_spec(&id).is_ok(), Kind::Plan => store.read_plan(&id).is_ok() } { bail!("{} '{}' already exists", kind_name(kind), id); }
                         let now = timestamp();
                         let value = match kind {
                             Kind::Spec => serde_json::to_value(Spec { id: id.clone(), title, seed, status: Status::Draft, created_at: now.clone(), updated_at: now, completed_at: None, completion_summary: None, objective: objective.unwrap_or_default(), constraints, acceptance, references })?,
-                            Kind::Plan => serde_json::to_value(Plan { id: id.clone(), title, seed, spec, status: Status::Draft, created_at: now.clone(), updated_at: now, completed_at: None, completion_summary: None, summary: summary.unwrap_or_default(), steps })?,
+                            Kind::Plan => serde_json::to_value(Plan { id: id.clone(), title, seed, spec, status: Status::Draft, created_at: now.clone(), updated_at: now, completed_at: None, completion_summary: None, block_reason: None, summary: summary.unwrap_or_default(), steps })?,
                         };
                         match kind { Kind::Spec => store.write(kind, &id, &serde_json::from_value::<Spec>(value.clone())?)?, Kind::Plan => store.write(kind, &id, &serde_json::from_value::<Plan>(value.clone())?)? }
                         Ok(serde_json::json!({if is_spec {"spec"} else {"plan"}:value}))
@@ -516,7 +1011,11 @@ async fn main() {
                                 let mut record = store.read_spec(&id)?;
                                 if let Some(value) = title { record.title = value; }
                                 if seed.is_some() { record.seed = seed; }
-                                if let Some(value) = status { record.status = value; }
+                                if let Some(value) = status {
+                                    store.check_transition(kind, &id, record.status, value, summary.as_deref())?;
+                                    record.status = value;
+                                    if value == Status::Done { record.completed_at = Some(timestamp()); record.completion_summary = summary.clone(); }
+                                }
                                 if let Some(value) = objective { record.objective = value; }
                                 if !constraints.is_empty() { record.constraints = constraints; }
                                 if !acceptance.is_empty() { record.acceptance = acceptance; }
@@ -527,8 +1026,18 @@ async fn main() {
                                 let mut record = store.read_plan(&id)?;
                                 if let Some(value) = title { record.title = value; }
                                 if seed.is_some() { record.seed = seed; }
+                                if let Some(ref linked) = spec {
+                                    let linked_spec = store.read_spec(linked)?;
+                                    if linked_spec.status == Status::Done && status.unwrap_or(record.status) != Status::Done { bail!("cannot link an unfinished plan to a completed spec"); }
+                                }
                                 if spec.is_some() { record.spec = spec; }
-                                if let Some(value) = status { record.status = value; }
+                                if let Some(value) = status {
+                                    if value == Status::Blocked { bail!("use plan block --reason to block a plan"); }
+                                    store.check_transition(kind, &id, record.status, value, summary.as_deref())?;
+                                    record.status = value;
+                                    record.block_reason = None;
+                                    if value == Status::Done { record.completed_at = Some(timestamp()); record.completion_summary = summary.clone(); }
+                                }
                                 if let Some(value) = summary { record.summary = value; }
                                 if !steps.is_empty() { record.steps = steps; }
                                 record.updated_at = timestamp(); store.write(kind, &id, &record)?; serde_json::to_value(record)?
@@ -546,7 +1055,13 @@ async fn main() {
             }
         }
     }.await;
-    let machine = cli.json || cli.robot || matches!(mode, OutputMode::Json | OutputMode::Robot | OutputMode::Toon);
+    if command_name == "completions" && result.is_ok() {
+        return;
+    }
+    let machine = matches!(
+        mode,
+        OutputMode::Json | OutputMode::Robot | OutputMode::Toon
+    );
     match result {
         Ok(data) if machine => {
             let mut object = serde_json::Map::new();
@@ -555,29 +1070,47 @@ async fn main() {
             object.extend(data.as_object().cloned().unwrap_or_default());
             let value = serde_json::Value::Object(object);
             if mode == OutputMode::Toon {
-                println!("{}", Envelope::success(value).to_toon().unwrap_or_default());
+                println!("{}", Envelope::success(data).to_toon().unwrap_or_default());
             } else {
                 println!("{value}");
             }
         }
-        Ok(data) => println!(
-            "{}",
-            ui::sections(&[(
-                "Result",
-                &[(
-                    "Data",
-                    &serde_json::to_string_pretty(&data).unwrap_or_default()
-                )]
-            )])
-        ),
+        Ok(data) => {
+            let rows = data
+                .as_object()
+                .map(|object| {
+                    object
+                        .iter()
+                        .map(|(key, value)| {
+                            let display = value
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| value.to_string());
+                            vec![key.to_owned(), display]
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            println!(
+                "{}\n{}",
+                Style::for_stdout().heading(command_name),
+                ui::table(&["Field", "Value"], &rows)
+            );
+        }
         Err(error) if machine => {
-            let value = serde_json::json!({"success":false,"command":command_name,"error":format!("{error:#}")});
+            let value = serde_json::json!({"success":false,"ok":false,"command":command_name,"data":null,"error":{"code":"command_failed","message":format!("{error:#}")}});
             if mode == OutputMode::Toon {
-                println!("{}", Envelope::<serde_json::Value>::failure("command_failed", format!("{error:#}")).to_toon().unwrap_or_default());
+                println!(
+                    "{}",
+                    Envelope::<serde_json::Value>::failure("command_failed", format!("{error:#}"))
+                        .to_toon()
+                        .unwrap_or_default()
+                );
             } else {
                 println!("{value}");
             }
-        },
+            std::process::exit(ExitCode::General as i32);
+        }
         Err(error) => {
             eprintln!(
                 "{}",
@@ -597,25 +1130,31 @@ fn command_name(command: &Command) -> &'static str {
         Command::Validate => "validate",
         Command::Doctor => "doctor",
         Command::Completions { .. } => "completions",
+        Command::Event { .. } => "event list",
+        Command::Audit => "audit",
+        Command::Ready => "ready",
+        Command::Search { .. } => "search",
+        Command::Stats => "stats",
+        Command::Prime => "prime",
+        Command::Timeline { .. } => "timeline",
         Command::Spec { command } => match command {
-            ArtifactCommand::Create { .. } => "spec create",
-            ArtifactCommand::Update { .. } => "spec update",
-            ArtifactCommand::Show { .. } => "spec show",
-            ArtifactCommand::List { .. } => "spec list",
-            ArtifactCommand::Start { .. } => "spec start",
-            ArtifactCommand::Complete { .. } => "spec complete",
-            ArtifactCommand::Block { .. } => "spec block",
-            ArtifactCommand::Resume { .. } => "spec resume",
+            SpecCommand::Create { .. } => "spec create",
+            SpecCommand::Update { .. } => "spec update",
+            SpecCommand::Show { .. } => "spec show",
+            SpecCommand::List { .. } => "spec list",
+            SpecCommand::Start { .. } => "spec start",
+            SpecCommand::Complete { .. } => "spec complete",
+            SpecCommand::Resume { .. } => "spec resume",
         },
         Command::Plan { command } => match command {
-            ArtifactCommand::Create { .. } => "plan create",
-            ArtifactCommand::Update { .. } => "plan update",
-            ArtifactCommand::Show { .. } => "plan show",
-            ArtifactCommand::List { .. } => "plan list",
-            ArtifactCommand::Start { .. } => "plan start",
-            ArtifactCommand::Complete { .. } => "plan complete",
-            ArtifactCommand::Block { .. } => "plan block",
-            ArtifactCommand::Resume { .. } => "plan resume",
+            PlanCommand::Create { .. } => "plan create",
+            PlanCommand::Update { .. } => "plan update",
+            PlanCommand::Show { .. } => "plan show",
+            PlanCommand::List { .. } => "plan list",
+            PlanCommand::Start { .. } => "plan start",
+            PlanCommand::Complete { .. } => "plan complete",
+            PlanCommand::Block { .. } => "plan block",
+            PlanCommand::Resume { .. } => "plan resume",
         },
     }
 }
