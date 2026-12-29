@@ -87,7 +87,7 @@ fn cli_spec_and_plan_lifecycle_and_index_rebuild() {
     );
     assert_eq!(created_spec["spec"]["status"], "draft");
     assert!(root.join(".espalier/specs.jsonl").exists());
-    assert!(root.join(".espalier/docs/session-spec.md").exists());
+    assert!(root.join(".espalier/docs/specs/session-spec.md").exists());
     let updated_spec = run(
         &root,
         &[
@@ -230,5 +230,192 @@ fn doctor_reports_store_and_completions_generate_shell_script() {
     assert!(script.contains("espalier"));
     assert!(script.contains("doctor"));
     assert!(script.contains("completions"));
+    let _ = fs::remove_dir_all(root);
+}
+
+fn output(root: &PathBuf, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_espalier"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn security_transitions_and_event_audit() {
+    let root = project("audit");
+    run(&root, &["init", "--json"]);
+    for id in ["../escape", "", "bad/name", "bad..name", "bad.name"] {
+        let result = output(&root, &["spec", "create", id, "--title", "X", "--json"]);
+        assert!(!result.status.success());
+        let error: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(error["success"], false);
+    }
+    assert!(
+        !output(&root, &["spec", "block", "x", "--reason", "x"])
+            .status
+            .success()
+    );
+    assert!(
+        !output(
+            &root,
+            &["spec", "create", "x", "--title", "x", "--step", "x"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !output(
+            &root,
+            &[
+                "plan", "create", "p", "--title", "P", "--spec", "missing", "--robot"
+            ]
+        )
+        .status
+        .success()
+    );
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "same",
+            "--title",
+            "Spec",
+            "--objective",
+            "spec body",
+            "--json",
+        ],
+    );
+    run(&root, &["spec", "start", "same", "--json"]);
+    run(
+        &root,
+        &[
+            "plan",
+            "create",
+            "same",
+            "--title",
+            "Plan",
+            "--spec",
+            "same",
+            "--summary",
+            "plan body",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        run(&root, &["spec", "list", "--json"])["specs"][0]["objective"],
+        "spec body"
+    );
+    assert_eq!(
+        run(&root, &["plan", "list", "--json"])["plans"][0]["summary"],
+        "plan body"
+    );
+    assert!(
+        !output(
+            &root,
+            &["spec", "complete", "same", "--summary", "done", "--json"]
+        )
+        .status
+        .success()
+    );
+    run(&root, &["plan", "start", "same", "--json"]);
+    run(
+        &root,
+        &["plan", "block", "same", "--reason", "waiting", "--json"],
+    );
+    assert_eq!(
+        run(&root, &["plan", "show", "same", "--json"])["plan"]["blockReason"],
+        "waiting"
+    );
+    assert_eq!(
+        run(&root, &["audit", "--json"])["blocked"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        !output(
+            &root,
+            &["plan", "update", "same", "--status", "done", "--json"]
+        )
+        .status
+        .success()
+    );
+    let plan = run(
+        &root,
+        &[
+            "plan",
+            "update",
+            "same",
+            "--status",
+            "done",
+            "--summary",
+            "finished",
+            "--json",
+        ],
+    );
+    assert!(plan["plan"]["completedAt"].is_string());
+    run(
+        &root,
+        &[
+            "spec",
+            "complete",
+            "same",
+            "--summary",
+            "finished",
+            "--json",
+        ],
+    );
+    assert!(
+        run(&root, &["event", "list", "--json"])["count"]
+            .as_u64()
+            .unwrap()
+            >= 6
+    );
+    assert!(
+        fs::read_to_string(root.join(".espalier/.gitignore"))
+            .unwrap()
+            .contains("!events.jsonl")
+    );
+    assert!(root.join(".espalier/docs/specs/same.md").is_file());
+    assert!(root.join(".espalier/docs/plans/same.md").is_file());
+    let toon = output(&root, &["plan", "show", "missing", "--format", "toon"]);
+    assert!(!toon.status.success());
+    assert!(String::from_utf8_lossy(&toon.stdout).contains("ok: false"));
+    let completion = output(&root, &["completions", "bash", "--json"]);
+    assert!(completion.status.success());
+    assert!(
+        !String::from_utf8_lossy(&completion.stdout)
+            .trim_start()
+            .starts_with('{')
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn legacy_markdown_and_blank_lines_remain_readable() {
+    let root = project("legacy-body");
+    run(&root, &["init", "--json"]);
+    run(
+        &root,
+        &["spec", "create", "legacy", "--title", "Title", "--json"],
+    );
+    let metadata = root.join(".espalier/specs.jsonl");
+    let text = fs::read_to_string(&metadata).unwrap();
+    fs::write(&metadata, format!("\n{text}\n")).unwrap();
+    fs::remove_file(root.join(".espalier/docs/specs/legacy.md")).unwrap();
+    fs::write(
+        root.join(".espalier/docs/legacy.md"),
+        "# Other heading\nFirst line\n",
+    )
+    .unwrap();
+    let shown = run(&root, &["spec", "show", "legacy", "--json"]);
+    assert_eq!(shown["spec"]["objective"], "# Other heading\nFirst line");
+    assert_eq!(
+        run(&root, &["spec", "list", "--json"])["specs"][0]["objective"],
+        "# Other heading\nFirst line"
+    );
     let _ = fs::remove_dir_all(root);
 }
