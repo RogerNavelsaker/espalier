@@ -6,8 +6,8 @@ use rhizome::{
     index::{self, Source, SourceRecord},
     jsonl,
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputArgs, OutputMode},
-    ui::{self, DiagnosticLevel, Style},
+    output::{Envelope, ErrorCode, ExitCode, OutputArgs, OutputMode, emit_failure},
+    ui::{self, Style},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -579,7 +579,6 @@ impl Store {
             .collect::<Vec<_>>()
             .join("\n")
             + "\n";
-        jsonl::atomic_write(path, lines.as_bytes())?;
         jsonl::atomic_write(
             self.body_path(kind, id),
             format!(
@@ -589,6 +588,7 @@ impl Store {
             )
             .as_bytes(),
         )?;
+        jsonl::atomic_write(path, lines.as_bytes())?;
         let event = serde_json::json!({"timestamp":timestamp(),"kind":kind_name(kind),"id":id,"status":serde_json::to_value(value)?["status"]});
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -681,19 +681,14 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let source = self
-            .dir()
-            .join(format!("index-source-{}.jsonl", std::process::id()));
+        let source = self.dir().join("index-source.jsonl");
         jsonl::atomic_write_jsonl(&source, &source_records)?;
         let (database, _) = index::rebuild_if_changed_with_schema_version(
             self.dir().join("index.db"),
-            &[Source {
-                path: source.clone(),
-            }],
+            &[Source { path: source }],
             INDEX_SCHEMA_VERSION,
         )
         .await?;
-        let _ = fs::remove_file(source);
         let connection = database.connect()?;
         let mut rows = connection
             .query("SELECT content FROM records ORDER BY id", ())
@@ -953,16 +948,8 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         Err(error) => {
-            if matches!(
-                mode,
-                OutputMode::Json | OutputMode::Robot | OutputMode::Toon
-            ) {
-                let envelope =
-                    Envelope::<serde_json::Value>::failure("invalid_arguments", error.to_string());
-                println!("{}", envelope.serialize(mode).unwrap_or_default());
-            } else {
-                error.print().ok();
-            }
+            let quiet = args.iter().any(|arg| arg == "--quiet");
+            let _ = emit_failure(mode, ErrorCode::Usage, error.to_string(), quiet);
             return std::process::ExitCode::from(ExitCode::Usage as u8);
         }
     };
@@ -1101,76 +1088,73 @@ async fn main() -> std::process::ExitCode {
     if matches!(command_name, "completions" | "capabilities") && result.is_ok() {
         return std::process::ExitCode::SUCCESS;
     }
+    let quiet = cli.output.quiet;
     let machine = matches!(
         mode,
         OutputMode::Json | OutputMode::Robot | OutputMode::Toon
     );
     match result {
         Ok(data) if machine => {
-            let mut object = serde_json::Map::new();
-            object.insert("success".into(), true.into());
-            object.insert("command".into(), command_name.into());
-            object.extend(data.as_object().cloned().unwrap_or_default());
-            let value = serde_json::Value::Object(object);
-            if mode == OutputMode::Toon {
-                println!("{}", Envelope::success(data).to_toon().unwrap_or_default());
-            } else {
-                println!("{value}");
+            if !quiet {
+                println!(
+                    "{}",
+                    Envelope::success(data).serialize(mode).unwrap_or_default()
+                );
             }
             std::process::ExitCode::SUCCESS
         }
         Ok(data) if command_name == "dispatch" => {
-            println!("{}", data["brief"].as_str().unwrap_or_default());
+            if !quiet {
+                println!("{}", data["brief"].as_str().unwrap_or_default());
+            }
             std::process::ExitCode::SUCCESS
         }
         Ok(data) => {
-            let rows = data
-                .as_object()
-                .map(|object| {
-                    object
-                        .iter()
-                        .map(|(key, value)| {
-                            let display = value
-                                .as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| value.to_string());
-                            vec![key.to_owned(), display]
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            println!(
-                "{}\n{}",
-                Style::for_stdout().heading(command_name),
-                ui::table(&["Field", "Value"], &rows)
-            );
+            if !quiet {
+                let rows = data
+                    .as_object()
+                    .map(|object| {
+                        object
+                            .iter()
+                            .map(|(key, value)| {
+                                let display = value
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| value.to_string());
+                                vec![key.to_owned(), display]
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "{}\n{}",
+                    Style::for_stdout().heading(command_name),
+                    ui::table(&["Field", "Value"], &rows)
+                );
+            }
             std::process::ExitCode::SUCCESS
         }
-        Err(error) if machine => {
-            let value = serde_json::json!({"success":false,"ok":false,"command":command_name,"data":null,"error":{"code":"command_failed","message":format!("{error:#}")}});
-            if mode == OutputMode::Toon {
-                println!(
-                    "{}",
-                    Envelope::<serde_json::Value>::failure("command_failed", format!("{error:#}"))
-                        .to_toon()
-                        .unwrap_or_default()
-                );
-            } else {
-                println!("{value}");
-            }
-            std::process::ExitCode::from(ExitCode::General as u8)
-        }
         Err(error) => {
-            eprintln!(
-                "{}",
-                ui::diagnostic(
-                    DiagnosticLevel::Error,
-                    &format!("{error:#}"),
-                    Style::for_stdout()
-                )
-            );
-            std::process::ExitCode::from(ExitCode::General as u8)
+            let (exit_code, error_code) = classify_error(&error);
+            let _ = emit_failure(mode, error_code, format!("{error:#}"), quiet);
+            std::process::ExitCode::from(exit_code as u8)
         }
+    }
+}
+fn classify_error(error: &anyhow::Error) -> (ExitCode, ErrorCode) {
+    let message = format!("{error:#}").to_ascii_lowercase();
+    if message.contains("not found") {
+        (ExitCode::NotFound, ErrorCode::NotFound)
+    } else if message.contains("already exists")
+        || message.contains("invalid transition")
+        || message.contains("cannot link")
+        || message.contains("cannot be blocked")
+        || message.contains("use complete to finish")
+        || message.contains("conflict")
+    {
+        (ExitCode::Conflict, ErrorCode::Conflict)
+    } else {
+        (ExitCode::General, ErrorCode::CommandFailed)
     }
 }
 fn command_name(command: &Command) -> &'static str {
@@ -1217,9 +1201,8 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn lifecycle_and_turso_index_rebuild() {
-        let root =
-            std::env::temp_dir().join(format!("espalier-{}-{}", std::process::id(), timestamp()));
-        let store = Store::new(&root);
+        let tempdir = tempfile::tempdir_in(".").unwrap();
+        let store = Store::new(tempdir.path());
         store.init().unwrap();
         let record = Spec {
             id: "test-spec".into(),
@@ -1258,6 +1241,5 @@ mod tests {
             )
             .unwrap();
         assert_eq!(completed["status"], "done");
-        let _ = fs::remove_dir_all(root);
     }
 }

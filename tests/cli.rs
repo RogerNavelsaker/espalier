@@ -19,7 +19,9 @@ fn run(root: &PathBuf, args: &[&str]) -> Value {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["ok"], true);
+    envelope["data"].clone()
 }
 
 #[test]
@@ -51,14 +53,10 @@ fn fixture_schema_cli_round_trip_and_json_robot_output() {
         .unwrap();
     }
     let listed = run(&root, &["spec", "list", "--status", "active", "--format", "json"]);
-    assert_eq!(listed["success"], true);
-    assert_eq!(listed["command"], "spec list");
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["specs"][0]["createdAt"], "2026-01-03T10:00:00.000Z");
     let shown = run(&root, &["plan", "show", "auth-refresh-v1", "--robot"]);
     assert_eq!(run(&root, &["validate", "--format", "json"])["valid"], true);
-    assert_eq!(shown["success"], true);
-    assert_eq!(shown["command"], "plan show");
     assert_eq!(shown["plan"]["steps"].as_array().unwrap().len(), 3);
     assert!(root.join(".espalier/index.db").exists());
     fs::write(root.join(".espalier/docs/orphan.md"), "# orphan\n").unwrap();
@@ -213,8 +211,8 @@ fn doctor_reports_store_and_completions_generate_shell_script() {
         String::from_utf8_lossy(&output.stderr)
     );
     let doctor: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(doctor["command"], "doctor");
-    assert_eq!(doctor["storeRootExists"], false);
+    assert_eq!(doctor["ok"], true);
+    assert_eq!(doctor["data"]["storeRootExists"], false);
 
     let output = Command::new(env!("CARGO_BIN_EXE_espalier"))
         .current_dir(&root)
@@ -249,7 +247,7 @@ fn security_transitions_and_event_audit() {
         let result = output(&root, &["spec", "create", id, "--title", "X", "--format", "json"]);
         assert!(!result.status.success());
         let error: Value = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(error["success"], false);
+        assert_eq!(error["ok"], false);
     }
     assert!(
         !output(&root, &["spec", "block", "x", "--reason", "x"])
@@ -789,5 +787,48 @@ fn receipts_bind_git_commit_and_migrate_existing_ignore_file() {
     );
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stdout).contains("stale"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn envelope_exit_codes_and_quiet() {
+    let root = project("envelope-exit-quiet");
+    run(&root, &["init", "--format", "json"]);
+
+    // Missing spec -> ExitCode::NotFound (3) and error.code == "not_found"
+    let not_found = output(&root, &["spec", "show", "missing-id", "--format", "json"]);
+    assert_eq!(not_found.status.code(), Some(3));
+    let env: Value = serde_json::from_slice(&not_found.stdout).unwrap();
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "not_found");
+
+    // Duplicate create -> ExitCode::Conflict (4) and error.code == "conflict"
+    run(
+        &root,
+        &["spec", "create", "s1", "--title", "S1", "--format", "json"],
+    );
+    let conflict = output(
+        &root,
+        &["spec", "create", "s1", "--title", "S1", "--format", "json"],
+    );
+    assert_eq!(conflict.status.code(), Some(4));
+    let env: Value = serde_json::from_slice(&conflict.stdout).unwrap();
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "conflict");
+
+    // --quiet suppresses stdout/stderr on both success and error
+    let quiet_ok = output(&root, &["spec", "show", "s1", "--quiet", "--format", "json"]);
+    assert!(quiet_ok.status.success());
+    assert!(quiet_ok.stdout.is_empty());
+    assert!(quiet_ok.stderr.is_empty());
+
+    let quiet_err = output(
+        &root,
+        &["spec", "show", "missing-id", "--quiet", "--format", "json"],
+    );
+    assert_eq!(quiet_err.status.code(), Some(3));
+    assert!(quiet_err.stdout.is_empty());
+    assert!(quiet_err.stderr.is_empty());
+
     let _ = fs::remove_dir_all(root);
 }
