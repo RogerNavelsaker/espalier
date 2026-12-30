@@ -32,8 +32,10 @@ struct Cli {
 enum Command {
     Init,
     Doctor,
+    Capabilities,
     Completions {
-        shell: String,
+        #[arg(value_enum)]
+        shell: rhizome::completions::CompletionShell,
     },
     Validate {
         #[arg(long)]
@@ -913,13 +915,13 @@ fn timestamp_at(secs: u64) -> String {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let mode = match OutputMode::for_stdout(args.iter()) {
         Ok(mode) => mode,
         Err(error) => {
             eprintln!("{error}");
-            std::process::exit(ExitCode::Usage as i32);
+            return std::process::ExitCode::from(ExitCode::Usage as u8);
         }
     };
     let mut leading = vec![std::env::args().next().unwrap_or_else(|| "espalier".into())];
@@ -948,7 +950,7 @@ async fn main() {
             ) =>
         {
             error.print().ok();
-            return;
+            return std::process::ExitCode::SUCCESS;
         }
         Err(error) => {
             if matches!(
@@ -961,7 +963,7 @@ async fn main() {
             } else {
                 error.print().ok();
             }
-            std::process::exit(ExitCode::Usage as i32);
+            return std::process::ExitCode::from(ExitCode::Usage as u8);
         }
     };
     let mode = if cli.output.robot || cli.output.format.is_some() {
@@ -970,10 +972,13 @@ async fn main() {
         mode
     };
     let command_name = command_name(&cli.command);
-    let cwd = std::env::current_dir().unwrap_or_else(|error| {
-        eprintln!("failed to get current directory: {error}");
-        std::process::exit(ExitCode::General as i32);
-    });
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            eprintln!("failed to get current directory: {error}");
+            return std::process::ExitCode::from(ExitCode::General as u8);
+        }
+    };
     let root = rhizome::StoreRef::discover(&cwd, "espalier", ".espalier")
         .map(|store| store.root)
         .unwrap_or(cwd);
@@ -986,15 +991,12 @@ async fn main() {
                 let report = rhizome::doctor::doctor(store.dir(), store.dir().join("locks/.lock"), store.dir().join("index.db"), &sources, INDEX_SCHEMA_VERSION).await?;
                 Ok(serde_json::json!({"storeRootExists":report.store_root_exists,"lockWritable":report.lock_writable,"indexFresh":report.index_fresh,"schemaVersion":report.schema_version}))
             }
+            Command::Capabilities => {
+                let caps = rhizome::capabilities::from_clap("espalier", &Cli::command());
+                print!("{}", rhizome::capabilities::format_capabilities(&caps, mode)?);
+                Ok(serde_json::Value::Null)
+            }
             Command::Completions { shell } => {
-                let shell = match shell.as_str() {
-                    "bash" => rhizome::completions::CompletionShell::Bash,
-                    "zsh" => rhizome::completions::CompletionShell::Zsh,
-                    "fish" => rhizome::completions::CompletionShell::Fish,
-                    "nushell" => rhizome::completions::CompletionShell::Nushell,
-                    "powershell" => rhizome::completions::CompletionShell::PowerShell,
-                    _ => bail!("unsupported shell '{shell}'; expected bash, zsh, fish, nushell, or powershell"),
-                };
                 let mut output = Vec::new();
                 rhizome::completions::generate_completions(&mut Cli::command(), shell, &mut output);
                 print!("{}", String::from_utf8(output)?);
@@ -1096,8 +1098,8 @@ async fn main() {
             }
         }
     }.await;
-    if command_name == "completions" && result.is_ok() {
-        return;
+    if matches!(command_name, "completions" | "capabilities") && result.is_ok() {
+        return std::process::ExitCode::SUCCESS;
     }
     let machine = matches!(
         mode,
@@ -1115,9 +1117,11 @@ async fn main() {
             } else {
                 println!("{value}");
             }
+            std::process::ExitCode::SUCCESS
         }
         Ok(data) if command_name == "dispatch" => {
             println!("{}", data["brief"].as_str().unwrap_or_default());
+            std::process::ExitCode::SUCCESS
         }
         Ok(data) => {
             let rows = data
@@ -1140,6 +1144,7 @@ async fn main() {
                 Style::for_stdout().heading(command_name),
                 ui::table(&["Field", "Value"], &rows)
             );
+            std::process::ExitCode::SUCCESS
         }
         Err(error) if machine => {
             let value = serde_json::json!({"success":false,"ok":false,"command":command_name,"data":null,"error":{"code":"command_failed","message":format!("{error:#}")}});
@@ -1153,7 +1158,7 @@ async fn main() {
             } else {
                 println!("{value}");
             }
-            std::process::exit(ExitCode::General as i32);
+            std::process::ExitCode::from(ExitCode::General as u8)
         }
         Err(error) => {
             eprintln!(
@@ -1164,7 +1169,7 @@ async fn main() {
                     Style::for_stdout()
                 )
             );
-            std::process::exit(ExitCode::General as i32);
+            std::process::ExitCode::from(ExitCode::General as u8)
         }
     }
 }
@@ -1176,6 +1181,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Attach { .. } => "attach",
         Command::Dispatch { .. } => "dispatch",
         Command::Doctor => "doctor",
+        Command::Capabilities => "capabilities",
         Command::Completions { .. } => "completions",
         Command::Event { .. } => "event list",
         Command::Audit => "audit",
