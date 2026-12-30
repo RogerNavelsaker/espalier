@@ -486,7 +486,9 @@ impl Store {
         )?)
     }
     fn init(&self) -> Result<()> {
-        for directory in ["docs/specs", "docs/plans", "templates", "locks"] {
+        fs::create_dir_all(self.dir().join("locks"))?;
+        let _lock = self.lock()?;
+        for directory in ["docs/specs", "docs/plans", "templates"] {
             fs::create_dir_all(self.dir().join(directory))?;
         }
         write_if_absent(&self.dir().join("events.jsonl"), "")?;
@@ -640,43 +642,38 @@ impl Store {
         seed: Option<&str>,
         spec: Option<&str>,
     ) -> Result<Vec<serde_json::Value>> {
-        let dir = self.path(kind, "").parent().unwrap().to_path_buf();
-        let mut files = fs::read_dir(dir)
-            .with_context(|| ".espalier is not initialized; run `espalier init` first".to_owned())?
-            .filter_map(std::result::Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-            .collect::<Vec<_>>();
-        files.sort();
+        if !self.dir().exists() {
+            bail!(".espalier is not initialized; run `espalier init` first");
+        }
+        let _lock = self.lock()?;
         let mut records = Vec::new();
-        for path in files
-            .into_iter()
-            .filter(|path| *path == self.path(kind, ""))
-        {
-            for line in fs::read_to_string(path)?
+        for item_kind in [Kind::Spec, Kind::Plan] {
+            let path = self.path(item_kind, "");
+            if !path.exists() {
+                continue;
+            }
+            for line in fs::read_to_string(&path)?
                 .lines()
                 .filter(|line| !line.trim().is_empty())
             {
                 let value: serde_json::Value = serde_json::from_str(line)?;
-                if status.is_some_and(|s| value["status"] != s.to_string())
-                    || seed.is_some_and(|s| value["seed"] != s)
-                    || spec.is_some_and(|s| value["spec"] != s)
-                {
-                    continue;
-                }
                 let id = value["id"].as_str().context("missing id")?;
-                let hydrated = match kind {
+                let hydrated = match item_kind {
                     Kind::Spec => serde_json::to_value(self.read_spec(id)?)?,
                     Kind::Plan => serde_json::to_value(self.read_plan(id)?)?,
                 };
-                records.push(hydrated);
+                records.push((item_kind, hydrated));
             }
         }
         let source_records = records
             .iter()
-            .map(|value| {
+            .map(|(item_kind, value)| {
                 Ok(SourceRecord {
-                    id: value["id"].as_str().unwrap_or_default().into(),
+                    id: format!(
+                        "{}:{}",
+                        kind_name(*item_kind),
+                        value["id"].as_str().unwrap_or_default()
+                    ),
                     content: value.to_string(),
                 })
             })
@@ -695,7 +692,19 @@ impl Store {
             .await?;
         let mut indexed = Vec::new();
         while let Some(row) = rows.next().await? {
-            indexed.push(serde_json::from_str(&row.get::<String>(0)?)?);
+            let value: serde_json::Value = serde_json::from_str(&row.get::<String>(0)?)?;
+            let matches_kind = match kind {
+                Kind::Spec => value.get("objective").is_some(),
+                Kind::Plan => value.get("steps").is_some(),
+            };
+            if !matches_kind
+                || status.is_some_and(|s| value["status"] != s.to_string())
+                || seed.is_some_and(|s| value["seed"] != s)
+                || spec.is_some_and(|s| value["spec"] != s)
+            {
+                continue;
+            }
+            indexed.push(value);
         }
         Ok(indexed)
     }
@@ -769,21 +778,6 @@ impl Store {
             Kind::Spec => {
                 let mut record = self.read_spec(id)?;
                 self.check_transition(kind, id, record.status, status, summary.as_deref())?;
-                if !matches!(
-                    (record.status, status),
-                    (Status::Draft, Status::Active) | (Status::Active, Status::Done)
-                ) && record.status != status
-                {
-                    bail!(
-                        "spec cannot transition from {} to {}",
-                        status_name(record.status),
-                        status_name(status)
-                    );
-                }
-                if status == Status::Done && summary.as_deref().is_none_or(|s| s.trim().is_empty())
-                {
-                    bail!("completing a spec requires --summary");
-                }
                 record.status = status;
                 record.updated_at = timestamp();
                 if status == Status::Done {
@@ -800,23 +794,6 @@ impl Store {
                     && summary.as_deref().is_none_or(|s| s.trim().is_empty())
                 {
                     bail!("blocking a plan requires --reason");
-                }
-                if !matches!(
-                    (record.status, status),
-                    (Status::Draft, Status::Active | Status::Blocked)
-                        | (Status::Active, Status::Blocked | Status::Done)
-                        | (Status::Blocked, Status::Active | Status::Done)
-                ) && record.status != status
-                {
-                    bail!(
-                        "plan cannot transition from {} to {}",
-                        status_name(record.status),
-                        status_name(status)
-                    );
-                }
-                if status == Status::Done && summary.as_deref().is_none_or(|s| s.trim().is_empty())
-                {
-                    bail!("completing a plan requires --summary");
                 }
                 if status == Status::Blocked {
                     record.block_reason = summary.clone();
@@ -912,32 +889,26 @@ fn timestamp_at(secs: u64) -> String {
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let quiet_hint = args.iter().any(|arg| arg == "--quiet");
     let mode = match OutputMode::for_stdout(args.iter()) {
         Ok(mode) => mode,
         Err(error) => {
-            eprintln!("{error}");
+            let _ = emit_failure(
+                OutputMode::for_stdout(std::iter::empty::<&str>()).unwrap_or(OutputMode::Json),
+                ErrorCode::Usage,
+                error.to_string(),
+                quiet_hint,
+            );
             return std::process::ExitCode::from(ExitCode::Usage as u8);
         }
     };
-    let mut leading = vec![std::env::args().next().unwrap_or_else(|| "espalier".into())];
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        if matches!(arg.as_str(), "--robot" | "--quiet") || arg.starts_with("--format=")
-        {
-            leading.push(arg.clone());
-        } else if arg == "--format" {
-            leading.push(arg.clone());
-            if let Some(value) = it.next() {
-                leading.push(value.clone());
-            }
-        } else {
-            rest.push(arg.clone());
-        }
-    }
-    leading.extend(rest);
-    let cli = match Cli::try_parse_from(leading) {
-        Ok(cli) => cli,
+    let matches = match Cli::command()
+        .mut_arg("robot", |a| a.global(true))
+        .mut_arg("quiet", |a| a.global(true))
+        .mut_arg("format", |a| a.global(true))
+        .try_get_matches()
+    {
+        Ok(matches) => matches,
         Err(error)
             if matches!(
                 error.kind(),
@@ -948,8 +919,14 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         Err(error) => {
-            let quiet = args.iter().any(|arg| arg == "--quiet");
-            let _ = emit_failure(mode, ErrorCode::Usage, error.to_string(), quiet);
+            let _ = emit_failure(mode, ErrorCode::Usage, error.to_string(), quiet_hint);
+            return std::process::ExitCode::from(ExitCode::Usage as u8);
+        }
+    };
+    let cli = match <Cli as clap::FromArgMatches>::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let _ = emit_failure(mode, ErrorCode::Usage, error.to_string(), quiet_hint);
             return std::process::ExitCode::from(ExitCode::Usage as u8);
         }
     };
@@ -974,19 +951,25 @@ async fn main() -> std::process::ExitCode {
         match cli.command {
             Command::Init => { store.init()?; Ok(serde_json::json!({"root":".","espalierDir":".espalier"})) }
             Command::Doctor => {
-                let sources = ["specs.jsonl", "plans.jsonl"].into_iter().map(|name| Source { path: store.dir().join(name) }).collect::<Vec<_>>();
+                let sources = vec![Source {
+                    path: store.dir().join("index-source.jsonl"),
+                }];
                 let report = rhizome::doctor::doctor(store.dir(), store.dir().join("locks/.lock"), store.dir().join("index.db"), &sources, INDEX_SCHEMA_VERSION).await?;
                 Ok(serde_json::json!({"storeRootExists":report.store_root_exists,"lockWritable":report.lock_writable,"indexFresh":report.index_fresh,"schemaVersion":report.schema_version}))
             }
             Command::Capabilities => {
-                let caps = rhizome::capabilities::from_clap("espalier", &Cli::command());
-                print!("{}", rhizome::capabilities::format_capabilities(&caps, mode)?);
+                if !cli.output.quiet {
+                    let caps = rhizome::capabilities::from_clap("espalier", &Cli::command());
+                    print!("{}", rhizome::capabilities::format_capabilities(&caps, mode)?);
+                }
                 Ok(serde_json::Value::Null)
             }
             Command::Completions { shell } => {
-                let mut output = Vec::new();
-                rhizome::completions::generate_completions(&mut Cli::command(), shell, &mut output);
-                print!("{}", String::from_utf8(output)?);
+                if !cli.output.quiet {
+                    let mut output = Vec::new();
+                    rhizome::completions::generate_completions(&mut Cli::command(), shell, &mut output);
+                    print!("{}", String::from_utf8(output)?);
+                }
                 Ok(serde_json::Value::Null)
             }
             Command::Validate { check_seeds } => { let mut problems = store.validate()?; if check_seeds { problems.extend(features::check_seeds(&store)?); } Ok(serde_json::json!({"valid":problems.is_empty(),"problems":problems})) }

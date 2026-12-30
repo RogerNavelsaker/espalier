@@ -832,3 +832,90 @@ fn envelope_exit_codes_and_quiet() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn filtered_spec_list_retains_all_plans_and_specs_in_index() {
+    let root = project("list-retains-index");
+    run(&root, &["init", "--format", "json"]);
+    run(
+        &root,
+        &["spec", "create", "s-draft", "--title", "Draft Spec", "--format", "json"],
+    );
+    run(
+        &root,
+        &["spec", "create", "s-active", "--title", "Active Spec", "--format", "json"],
+    );
+    run(&root, &["spec", "start", "s-active", "--format", "json"]);
+    run(
+        &root,
+        &[
+            "plan",
+            "create",
+            "p1",
+            "--title",
+            "Plan 1",
+            "--spec",
+            "s-active",
+            "--format",
+            "json",
+        ],
+    );
+
+    let filtered_specs = run(&root, &["spec", "list", "--status", "active", "--format", "json"]);
+    assert_eq!(filtered_specs["count"], 1);
+    assert_eq!(filtered_specs["specs"][0]["id"], "s-active");
+
+    let plans = run(&root, &["plan", "list", "--format", "json"]);
+    assert_eq!(plans["count"], 1);
+    assert_eq!(plans["plans"][0]["id"], "p1");
+
+    let all_specs = run(&root, &["spec", "list", "--format", "json"]);
+    assert_eq!(all_specs["count"], 2);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn doctor_reports_index_fresh_after_init_and_list() {
+    let root = project("doctor-fresh-after-list");
+    run(&root, &["init", "--format", "json"]);
+    run(&root, &["spec", "list", "--format", "json"]);
+
+    let doctor = run(&root, &["doctor", "--format", "json"]);
+    assert_eq!(doctor["storeRootExists"], true);
+    assert_eq!(doctor["lockWritable"], true);
+    assert_eq!(doctor["indexFresh"], true);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn invalid_cli_flags_and_quiet_capabilities_completions() {
+    let root = project("cli-errors-and-quiet");
+
+    for flag in ["--format", "--robot"] {
+        let mut args = vec!["spec", "list", "--bogus-flag"];
+        if flag == "--format" {
+            args.extend(["--format", "json"]);
+        } else {
+            args.push("--robot");
+        }
+        let out = output(&root, &args);
+        assert_eq!(out.status.code(), Some(2));
+        let env: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "usage");
+    }
+
+    let quiet_caps = output(&root, &["capabilities", "--quiet"]);
+    assert!(quiet_caps.status.success());
+    assert!(quiet_caps.stdout.is_empty());
+    assert!(quiet_caps.stderr.is_empty());
+
+    let quiet_comp = output(&root, &["completions", "bash", "--quiet"]);
+    assert!(quiet_comp.status.success());
+    assert!(quiet_comp.stdout.is_empty());
+    assert!(quiet_comp.stderr.is_empty());
+
+    let _ = fs::remove_dir_all(root);
+}

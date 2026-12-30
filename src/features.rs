@@ -250,6 +250,7 @@ fn status(receipt: Option<&Receipt>, hash: &str) -> &'static str {
     }
 }
 pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
+    let _lock = store.lock()?;
     let kind = resolve(store, id)?;
     let cmds = commands(store, kind, id)?;
     let mut new = Vec::new();
@@ -282,7 +283,11 @@ pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
         });
     }
     let (after, _) = snapshot(store, kind, id)?;
-    let _lock = store.lock()?;
+    for r in &mut new {
+        if r.content_hash != after {
+            r.status = "stale".into();
+        }
+    }
     ensure_tracked(store, "receipts.jsonl")?;
     let path = store.dir().join("receipts.jsonl");
     let mut all: Vec<Receipt> = records(&path)?;
