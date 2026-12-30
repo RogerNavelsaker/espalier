@@ -919,3 +919,130 @@ fn invalid_cli_flags_and_quiet_capabilities_completions() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn cli_merge_driver_clean_and_conflict() {
+    let root = project("merge-driver");
+    let base = root.join("base.jsonl");
+    let ours = root.join("ours.jsonl");
+    let theirs = root.join("theirs.jsonl");
+
+    // Clean 3-way merge: ours adds s2, theirs adds s3
+    fs::write(&base, "{\"id\":\"s1\",\"title\":\"Base\"}\n").unwrap();
+    fs::write(
+        &ours,
+        "{\"id\":\"s1\",\"title\":\"Base\"}\n{\"id\":\"s2\",\"title\":\"Ours\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        &theirs,
+        "{\"id\":\"s1\",\"title\":\"Base\"}\n{\"id\":\"s3\",\"title\":\"Theirs\"}\n",
+    )
+    .unwrap();
+
+    let clean = Command::new(env!("CARGO_BIN_EXE_espalier"))
+        .current_dir(&root)
+        .args([
+            "merge-driver",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+            ".espalier/specs.jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        clean.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let merged = fs::read_to_string(&ours).unwrap();
+    assert!(merged.contains("\"id\":\"s1\""));
+    assert!(merged.contains("\"id\":\"s2\""));
+    assert!(merged.contains("\"id\":\"s3\""));
+
+    // Conflict: both modify s1 differently
+    fs::write(&ours, "{\"id\":\"s1\",\"title\":\"OursEdit\"}\n").unwrap();
+    fs::write(&theirs, "{\"id\":\"s1\",\"title\":\"TheirsEdit\"}\n").unwrap();
+    let conflict = Command::new(env!("CARGO_BIN_EXE_espalier"))
+        .current_dir(&root)
+        .args([
+            "merge-driver",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+            ".espalier/specs.jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(4));
+    assert!(!conflict.stderr.is_empty());
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn cli_init_configures_gitattributes_and_git_driver() {
+    let root = project("init-git-driver");
+    let git_init = Command::new("git")
+        .current_dir(&root)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    fs::write(
+        root.join(".gitattributes"),
+        ".espalier/*.jsonl merge=union\n*.md text\n",
+    )
+    .unwrap();
+
+    run(&root, &["init", "--format", "json"]);
+
+    let gitattributes = fs::read_to_string(root.join(".gitattributes")).unwrap();
+    assert!(!gitattributes.contains(".espalier/*.jsonl merge=union"));
+    assert!(gitattributes.contains(".espalier/specs.jsonl merge=espalier-jsonl"));
+    assert!(gitattributes.contains(".espalier/plans.jsonl merge=espalier-jsonl"));
+    assert!(gitattributes.contains(".espalier/receipts.jsonl merge=espalier-jsonl"));
+    assert!(gitattributes.contains("*.md text"));
+
+    let driver = Command::new("git")
+        .current_dir(&root)
+        .args(["config", "--get", "merge.espalier-jsonl.driver"])
+        .output()
+        .unwrap();
+    assert!(driver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&driver.stdout).trim(),
+        "espalier merge-driver %O %A %B %P"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn cli_doctor_reports_merge_strategy_status() {
+    let root = project("doctor-merge-strategy");
+    let git_init = Command::new("git")
+        .current_dir(&root)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    run(&root, &["init", "--format", "json"]);
+    let doctor = run(&root, &["doctor", "--format", "json"]);
+    assert_eq!(doctor["mergeStrategy"]["inGitRepo"], true);
+    assert_eq!(doctor["mergeStrategy"]["gitattributesConfigured"], true);
+    assert_eq!(doctor["mergeStrategy"]["driverRegistered"], true);
+    assert_eq!(
+        doctor["mergeStrategy"]["driver"],
+        "espalier merge-driver %O %A %B %P"
+    );
+    assert_eq!(
+        doctor["mergeStrategy"]["attributes"][".espalier/specs.jsonl"],
+        "espalier-jsonl"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
