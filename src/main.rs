@@ -32,6 +32,12 @@ struct Cli {
 enum Command {
     Init,
     Doctor,
+    MergeDriver {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
+        path: Option<PathBuf>,
+    },
     Capabilities,
     Completions {
         #[arg(value_enum)]
@@ -943,20 +949,45 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(ExitCode::General as u8);
         }
     };
+    if let Command::MergeDriver {
+        base,
+        ours,
+        theirs,
+        path: _,
+    } = cli.command
+    {
+        return run_merge_driver(&base, &ours, &theirs);
+    }
     let root = rhizome::StoreRef::discover(&cwd, "espalier", ".espalier")
         .map(|store| store.root)
         .unwrap_or(cwd);
     let store = Store::new(root);
     let result: Result<serde_json::Value> = async {
         match cli.command {
-            Command::Init => { store.init()?; Ok(serde_json::json!({"root":".","espalierDir":".espalier"})) }
+            Command::Init => {
+                store.init()?;
+                let store_dir = store.dir();
+                let repo_root = store_dir.parent().unwrap_or(&store.root);
+                configure_git_merge_driver(repo_root)?;
+                Ok(serde_json::json!({"root":".","espalierDir":".espalier"}))
+            }
             Command::Doctor => {
                 let sources = vec![Source {
                     path: store.dir().join("index-source.jsonl"),
                 }];
                 let report = rhizome::doctor::doctor(store.dir(), store.dir().join("locks/.lock"), store.dir().join("index.db"), &sources, INDEX_SCHEMA_VERSION).await?;
-                Ok(serde_json::json!({"storeRootExists":report.store_root_exists,"lockWritable":report.lock_writable,"indexFresh":report.index_fresh,"schemaVersion":report.schema_version}))
+                let store_dir = store.dir();
+                let repo_root = store_dir.parent().unwrap_or(&store.root);
+                let merge_strategy = check_merge_strategy(repo_root);
+                Ok(serde_json::json!({
+                    "storeRootExists": report.store_root_exists,
+                    "lockWritable": report.lock_writable,
+                    "indexFresh": report.index_fresh,
+                    "schemaVersion": report.schema_version,
+                    "mergeStrategy": merge_strategy,
+                }))
             }
+            Command::MergeDriver { .. } => unreachable!("handled before store discovery"),
             Command::Capabilities => {
                 if !cli.output.quiet {
                     let caps = rhizome::capabilities::from_clap("espalier", &Cli::command());
@@ -1143,6 +1174,7 @@ fn classify_error(error: &anyhow::Error) -> (ExitCode, ErrorCode) {
 fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Init => "init",
+        Command::MergeDriver { .. } => "merge-driver",
         Command::Validate { .. } => "validate",
         Command::Verify { .. } => "verify",
         Command::Attach { .. } => "attach",
@@ -1177,6 +1209,192 @@ fn command_name(command: &Command) -> &'static str {
             PlanCommand::Resume { .. } => "plan resume",
         },
     }
+}
+
+fn run_merge_driver(
+    base: &std::path::Path,
+    ours: &std::path::Path,
+    theirs: &std::path::Path,
+) -> std::process::ExitCode {
+    let read_file = |path: &std::path::Path, label: &str| -> Result<String, String> {
+        std::fs::read_to_string(path)
+            .map_err(|err| format!("failed to read {label} {}: {err}", path.display()))
+    };
+    let base_str = match read_file(base, "base") {
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return std::process::ExitCode::from(ExitCode::Conflict as u8);
+        }
+    };
+    let ours_str = match read_file(ours, "ours") {
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return std::process::ExitCode::from(ExitCode::Conflict as u8);
+        }
+    };
+    let theirs_str = match read_file(theirs, "theirs") {
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return std::process::ExitCode::from(ExitCode::Conflict as u8);
+        }
+    };
+
+    match rhizome::merge::merge_jsonl_3way(&base_str, &ours_str, &theirs_str) {
+        Ok(merged) => {
+            if let Err(err) = rhizome::jsonl::atomic_write(ours, merged.as_bytes()) {
+                eprintln!("failed to write merged output to {}: {err}", ours.display());
+                return std::process::ExitCode::from(ExitCode::Conflict as u8);
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::ExitCode::from(ExitCode::Conflict as u8)
+        }
+    }
+}
+
+const ESPALIER_JSONL_ATTR_FILES: &[&str] = &[
+    ".espalier/specs.jsonl",
+    ".espalier/plans.jsonl",
+    ".espalier/receipts.jsonl",
+];
+
+fn configure_git_merge_driver(repo_root: &std::path::Path) -> Result<()> {
+    let gitattributes_path = repo_root.join(".gitattributes");
+    let existing = match std::fs::read_to_string(&gitattributes_path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut covered = [false; 3];
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed == ".espalier/*.jsonl merge=union" {
+            continue;
+        }
+        let mut replaced = false;
+        for (idx, file) in ESPALIER_JSONL_ATTR_FILES.iter().enumerate() {
+            if let Some(rest) = trimmed.strip_prefix(file)
+                && rest.starts_with(char::is_whitespace)
+            {
+                let attr = rest.trim();
+                if attr == "merge=union" || attr == "merge=espalier-jsonl" {
+                    lines.push(format!("{file} merge=espalier-jsonl"));
+                } else {
+                    lines.push(raw_line.to_string());
+                }
+                covered[idx] = true;
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            lines.push(raw_line.to_string());
+        }
+    }
+    for (idx, file) in ESPALIER_JSONL_ATTR_FILES.iter().enumerate() {
+        if !covered[idx] {
+            lines.push(format!("{file} merge=espalier-jsonl"));
+        }
+    }
+    let mut updated = lines.join("\n");
+    if !updated.is_empty() {
+        updated.push('\n');
+    }
+    rhizome::jsonl::atomic_write(&gitattributes_path, updated.as_bytes())?;
+
+    let inside_git = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true");
+    if inside_git {
+        for (key, value) in [
+            ("merge.espalier-jsonl.name", "espalier 3-way JSONL merge driver"),
+            ("merge.espalier-jsonl.driver", "espalier merge-driver %O %A %B %P"),
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args(["config", key, value])
+                .status()?;
+            if !status.success() {
+                anyhow::bail!("git config {key} failed with status {status}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_merge_strategy(repo_root: &std::path::Path) -> serde_json::Value {
+    let inside_git = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true");
+    if !inside_git {
+        return serde_json::json!({
+            "inGitRepo": false,
+            "gitattributesConfigured": false,
+            "driverRegistered": false,
+        });
+    }
+
+    let attr_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["check-attr", "merge", "--"])
+        .args(ESPALIER_JSONL_ATTR_FILES)
+        .output();
+    let mut attributes = serde_json::Map::new();
+    let mut all_configured = true;
+    if let Ok(out) = attr_out
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Some((path, rest)) = line.split_once(": merge: ") {
+                let val = rest.trim();
+                if val != "espalier-jsonl" {
+                    all_configured = false;
+                }
+                attributes.insert(path.trim().to_string(), serde_json::Value::String(val.to_string()));
+            }
+        }
+    } else {
+        all_configured = false;
+    }
+    if attributes.len() < ESPALIER_JSONL_ATTR_FILES.len() {
+        all_configured = false;
+    }
+
+    let driver = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["config", "--get", "merge.espalier-jsonl.driver"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+    let driver_registered = driver
+        .as_deref()
+        .is_some_and(|d| d == "espalier merge-driver %O %A %B %P");
+
+    serde_json::json!({
+        "inGitRepo": true,
+        "gitattributesConfigured": all_configured,
+        "driverRegistered": driver_registered,
+        "driver": driver,
+        "attributes": attributes,
+    })
 }
 
 #[cfg(test)]
