@@ -7,7 +7,7 @@ Global contract: RogerNavelsaker/home PR #27 at `e7e96af220b406279a1c0c968d5a28e
 - Owner: `suite-phase1-local-plan-8dc2bc`.
 - #3 verifier and receipt compatibility: `suite-phase1-local-plan-53b59d`, coordinator `main-f3c9e1`.
 - #5 Espalier stats consumer: `suite-phase1-local-plan-7cfcb4`, coordinator `main-2b7200`.
-- Local Seeds graph edges: owner blocks both implementation slices. Each slice has its own entry, exit and CLI acceptance evidence in its Seeds record.
+- The owner seed records scope and traceability; it is not a blocker. The #3 and #5 slices have no local dependency edge and can start independently after their documented external entry conditions. Each slice has its own exit and CLI acceptance evidence in its Seeds record.
 
 ## External dependencies and gates
 
