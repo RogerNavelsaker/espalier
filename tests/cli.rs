@@ -626,7 +626,7 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
             "--title",
             "Policy",
             "--acceptance",
-            "cmd: cargo test --locked",
+            "cmd: true",
             "--format",
             "json",
         ],
@@ -640,11 +640,11 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
             .unwrap(),
     )
     .unwrap();
-    ticket["ticket"] = serde_json::json!({"schema": 2, "bind_commit": false, "cwd": ".", "allow": [["cargo", "test", "--locked"]]});
+    ticket["ticket"] = serde_json::json!({"schema": 2, "bind_commit": false, "cwd": ".", "allow": [["true"]]});
     ticket["acceptance"]
         .as_array_mut()
         .unwrap()
-        .push(serde_json::json!("cmd: cargo test --locked"));
+        .push(serde_json::json!("cmd: true"));
     fs::write(&metadata, format!("{ticket}\n")).unwrap();
     let policy_commit = commit(&policy);
     assert!(
@@ -658,6 +658,14 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
 
     fs::write(target.join(".espalier/specs.jsonl"), "not valid json\n").unwrap();
     let _target_commit_with_malformed_metadata = commit(&target);
+    fs::write(
+        target.join(".espalier/receipts.jsonl"),
+        concat!(
+            "{\"kind\":\"spec\",\"id\":\"s\",\"command\":\"true\",\"exit_code\":0,\"timestamp\":\"old\",\"commit\":null,\"content_hash\":\"old\",\"status\":\"pass\"}\n",
+            "{\"kind\":\"spec\",\"id\":\"s\",\"command\":\"older v2 command\",\"exit_code\":0,\"timestamp\":\"old\",\"commit\":null,\"content_hash\":\"old\",\"status\":\"pass\",\"schema\":2}\n"
+        ),
+    )
+    .unwrap();
 
     let result = output(
         &target,
@@ -672,15 +680,72 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
             "json",
         ],
     );
-    assert_eq!(result.status.code(), Some(2));
-    assert!(
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "{}",
         String::from_utf8_lossy(&result.stdout)
-            .contains("v2-gated cargo execution requires --cargo-vendor-dir")
     );
-    assert!(!target.join("should-not-run").exists());
-
-    let vendor = project("policy-vendor-dir");
-    let with_vendor = output(
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["data"]["status"], "pass");
+    assert_eq!(report["data"]["receipts"][0]["schema"], 2);
+    assert_eq!(report["data"]["receipts"][0]["allowed_by"][0], "true");
+    let typed_report: VerifyReport = serde_json::from_value(report["data"].clone()).unwrap();
+    assert_eq!(typed_report.status, "pass");
+    assert_eq!(typed_report.receipts.len(), 1);
+    let persisted_receipts: Vec<Value> = fs::read_to_string(target.join(".espalier/receipts.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(persisted_receipts.len(), 2);
+    assert!(persisted_receipts.iter().any(|receipt| {
+        receipt["command"] == "older v2 command" && receipt["schema"] == 2
+    }));
+    assert!(persisted_receipts.iter().any(|receipt| {
+        receipt["command"] == "true" && receipt["schema"] == 2 && receipt["timestamp"] != "old"
+    }));
+    ticket["acceptance"] = serde_json::json!(["cmd: false"]);
+    ticket["ticket"]["allow"] = serde_json::json!([["false"]]);
+    fs::write(&metadata, format!("{ticket}\n")).unwrap();
+    assert!(Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "failure fixture"
+        ])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    let failed_policy_commit = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&policy)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    assert!(Command::new("git")
+        .args(["update-ref", "refs/remotes/origin/main", &failed_policy_commit])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    let failed = output(
         &target,
         &[
             "verify",
@@ -689,14 +754,46 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
             policy.to_str().unwrap(),
             "--policy-ref",
             "refs/remotes/origin/main",
-            "--cargo-vendor-dir",
-            vendor.to_str().unwrap(),
             "--format",
             "json",
         ],
     );
-    assert_eq!(with_vendor.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&with_vendor.stdout).contains("V2Gated command execution is disabled"));
+    assert_eq!(
+        failed.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&failed.stdout)
+    );
+    let failed_report: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(failed_report["error"]["code"], "command_failed");
+    assert!(failed_report["data"].is_null());
+    let final_receipts: Vec<Value> = fs::read_to_string(target.join(".espalier/receipts.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(final_receipts.iter().filter(|receipt| receipt["command"] == "false").count(), 1);
+    let before_rejected = fs::read_to_string(target.join(".espalier/receipts.jsonl")).unwrap();
+    let rejected = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--require-commit",
+            "0000000000000000000000000000000000000000",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(rejected.status.code(), Some(4));
+    assert_eq!(
+        fs::read_to_string(target.join(".espalier/receipts.jsonl")).unwrap(),
+        before_rejected
+    );
 
     let overlapping_vendor = output(
         &target,
@@ -778,7 +875,6 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
     fs::write(&git_config, original_config).unwrap();
     let _ = fs::remove_dir_all(target);
     let _ = fs::remove_dir_all(policy);
-    let _ = fs::remove_dir_all(vendor);
 }
 
 #[test]
@@ -872,12 +968,178 @@ fn trusted_policy_preflight_binds_commit_and_rejects_bad_roots_or_refs() {
             "json",
         ],
     );
-    assert_eq!(verified.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&verified.stdout).contains("command execution is disabled"),
+    assert_eq!(
+        verified.status.code(),
+        Some(0),
         "{}",
         String::from_utf8_lossy(&verified.stdout)
     );
+    let report: Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(report["data"]["status"], "pass");
+    assert_eq!(report["data"]["receipts"][0]["schema"], 2);
+    assert_eq!(report["data"]["receipts"][0]["policy_commit"], policy_commit);
+    let typed_report: VerifyReport = serde_json::from_value(report["data"].clone()).unwrap();
+    assert_eq!(typed_report.status, "pass");
+    assert_eq!(typed_report.receipts.len(), 1);
+
+    let policy_metadata = policy.join(".espalier/specs.jsonl");
+    let mut policy_record: Value = serde_json::from_str(
+        fs::read_to_string(&policy_metadata)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    policy_record["acceptance"] = serde_json::json!(["cmd: sleep 10"]);
+    fs::write(&policy_metadata, format!("{policy_record}\n")).unwrap();
+    assert!(Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "timeout fixture"
+        ])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    let timeout_policy_commit = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&policy)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    assert!(Command::new("git")
+        .args(["update-ref", "refs/remotes/origin/main", &timeout_policy_commit])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    let timed_out = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--require-commit",
+            &target_commit,
+            "--timeout",
+            "1",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        timed_out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&timed_out.stdout)
+    );
+    let timeout_report: Value = serde_json::from_slice(&timed_out.stdout).unwrap();
+    assert_eq!(timeout_report["error"]["code"], "command_failed");
+    assert!(timeout_report["data"].is_null());
+    let timeout_receipts: Vec<Value> = fs::read_to_string(target.join(".espalier/receipts.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(timeout_receipts.iter().any(|receipt| {
+        receipt["command"] == "sleep 10"
+            && receipt["status"] == "fail"
+            && receipt["exit_code"].is_null()
+    }));
+
+    policy_record["acceptance"] = serde_json::json!(["cmd: touch gated-created"]);
+    fs::write(&policy_metadata, format!("{policy_record}\n")).unwrap();
+    assert!(Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "stale fixture"
+        ])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    let stale_policy_commit = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&policy)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    assert!(Command::new("git")
+        .args(["update-ref", "refs/remotes/origin/main", &stale_policy_commit])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    let stale = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--require-commit",
+            &target_commit,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        stale.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&stale.stdout)
+    );
+    let stale_report: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(stale_report["error"]["code"], "conflict");
+    assert!(stale_report["data"].is_null());
+    let stale_receipts: Vec<Value> = fs::read_to_string(target.join(".espalier/receipts.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(stale_receipts.iter().any(|receipt| {
+        receipt["command"] == "touch gated-created" && receipt["status"] == "stale"
+    }));
+    assert!(target.join("gated-created").exists());
+    fs::remove_file(target.join("gated-created")).unwrap();
 
     let missing_commit = output(
         &target,

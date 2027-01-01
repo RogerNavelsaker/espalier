@@ -297,6 +297,7 @@ struct ValidatedCommand {
 
 #[derive(Clone)]
 struct ValidatedPolicy {
+    id: String,
     mode: VerifyMode,
     kind: Kind,
     policy_root: PathBuf,
@@ -1320,6 +1321,7 @@ fn validate_trusted_policy(
     let result = ValidatedPolicy {
         mode,
         kind,
+        id: id.to_owned(),
         policy_root,
         target_root,
         policy_ref: policy_ref.to_owned(),
@@ -1441,6 +1443,31 @@ fn open_target_descriptors(root: &Path) -> std::result::Result<TargetDescriptors
         espalier,
         locks,
     })
+}
+
+#[cfg(unix)]
+fn check_target_root_identity(
+    descriptors: &TargetDescriptors,
+    root: &Path,
+) -> std::result::Result<(), VerifyError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let mut opened = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(descriptors._root.as_raw_fd(), &mut opened) } < 0 {
+        return Err(VerifyError::CommandFailed(format!(
+            "checking pinned target root descriptor failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let current = fs::metadata(root).map_err(|error| {
+        VerifyError::Conflict(format!("rechecking target root failed: {error}"))
+    })?;
+    if opened.st_dev != current.dev() || opened.st_ino != current.ino() {
+        return Err(VerifyError::Conflict(
+            "target root changed after its descriptor was opened".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1629,12 +1656,11 @@ fn snapshot_target_gated(
         let path = git_path(bytes).map_err(|error| {
             VerifyError::CommandFailed(format!("decoding tracked path failed: {error}"))
         })?;
-        if path.components().next().is_some_and(|component| {
-            component
-                .as_os_str()
-                .to_string_lossy()
-                .starts_with(".espalier")
-        }) {
+        if path
+            .components()
+            .next()
+            .is_some_and(|component| component.as_os_str() == std::ffi::OsStr::new(".espalier"))
+        {
             continue;
         }
         paths.push(path);
@@ -1822,8 +1848,58 @@ fn create_child_environment(
 struct CommandResult {
     exit_code: Option<i32>,
     passed: bool,
-    stdout_sha256: String,
-    stderr_sha256: String,
+    stdout_sha256: Option<String>,
+    stderr_sha256: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn open_command_cwd(
+    descriptors: &TargetDescriptors,
+    policy: &ValidatedPolicy,
+) -> std::result::Result<std::os::fd::OwnedFd, VerifyError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let relative = policy
+        .cwd
+        .strip_prefix(&policy.target_root)
+        .map_err(|_| VerifyError::Conflict("validated command cwd escaped target root".into()))?;
+    let mut current = unsafe {
+        let fd = libc::fcntl(descriptors._root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3);
+        if fd < 0 {
+            return Err(VerifyError::CommandFailed(format!(
+                "duplicating target directory descriptor: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        std::os::fd::OwnedFd::from_raw_fd(fd)
+    };
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            if matches!(component, std::path::Component::CurDir) {
+                continue;
+            }
+            return Err(VerifyError::Conflict(
+                "validated command cwd contains an unsafe path component".into(),
+            ));
+        };
+        let name = std::ffi::CString::new(name.as_encoded_bytes()).map_err(|error| {
+            VerifyError::Usage(format!("invalid command cwd component: {error}"))
+        })?;
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(VerifyError::Conflict(format!(
+                "opening descriptor-anchored command cwd failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        current = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    }
+    Ok(current)
 }
 
 fn hash_pipe<R: std::io::Read>(mut reader: R) -> std::io::Result<String> {
@@ -1892,18 +1968,41 @@ fn execute_gated_command(
     })?;
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
-    thread::Builder::new()
+    let stdout_drain = thread::Builder::new()
         .name("espalier-verify-stdout".into())
         .spawn(move || {
             let _ = stdout_tx.send(hash_pipe(stdout));
-        })
-        .map_err(|error| VerifyError::CommandFailed(format!("starting stdout drain: {error}")))?;
-    thread::Builder::new()
+        });
+    let stdout_drain = match stdout_drain {
+        Ok(handle) => handle,
+        Err(error) => {
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            return Err(VerifyError::CommandFailed(format!(
+                "starting stdout drain: {error}"
+            )));
+        }
+    };
+    let stderr_drain = thread::Builder::new()
         .name("espalier-verify-stderr".into())
         .spawn(move || {
             let _ = stderr_tx.send(hash_pipe(stderr));
-        })
-        .map_err(|error| VerifyError::CommandFailed(format!("starting stderr drain: {error}")))?;
+        });
+    let stderr_drain = match stderr_drain {
+        Ok(handle) => handle,
+        Err(error) => {
+            unsafe {
+                libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            let _ = stdout_drain.join();
+            return Err(VerifyError::CommandFailed(format!(
+                "starting stderr drain: {error}"
+            )));
+        }
+    };
 
     let pid = child.id() as libc::pid_t;
     let start = Instant::now();
@@ -1929,6 +2028,10 @@ fn execute_gated_command(
                 unexpected_reap = true;
                 break;
             }
+            unsafe {
+                libc::killpg(pid, libc::SIGKILL);
+            }
+            let _ = child.wait();
             return Err(VerifyError::CommandFailed(format!(
                 "waitid failed: {error}"
             )));
@@ -1949,30 +2052,309 @@ fn execute_gated_command(
         thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(500));
     }
-    let status = child.wait().ok();
+    let status = child.wait().map_err(|error| {
+        VerifyError::CommandFailed(format!("reaping acceptance command failed: {error}"))
+    })?;
     let stdout_sha256 = stdout_rx
         .recv_timeout(Duration::from_secs(2))
-        .ok()
-        .and_then(std::result::Result::ok)
-        .unwrap_or_default();
+        .map_err(|error| {
+            VerifyError::CommandFailed(format!("collecting stdout digest failed: {error}"))
+        })?
+        .map_err(|error| {
+            VerifyError::CommandFailed(format!("hashing acceptance stdout failed: {error}"))
+        })?;
     let stderr_sha256 = stderr_rx
         .recv_timeout(Duration::from_secs(2))
-        .ok()
-        .and_then(std::result::Result::ok)
-        .unwrap_or_default();
+        .map_err(|error| {
+            VerifyError::CommandFailed(format!("collecting stderr digest failed: {error}"))
+        })?
+        .map_err(|error| {
+            VerifyError::CommandFailed(format!("hashing acceptance stderr failed: {error}"))
+        })?;
+    stdout_drain
+        .join()
+        .map_err(|_| VerifyError::CommandFailed("stdout digest worker panicked".into()))?;
+    stderr_drain
+        .join()
+        .map_err(|_| VerifyError::CommandFailed("stderr digest worker panicked".into()))?;
     Ok(CommandResult {
         exit_code: if timed_out || unexpected_reap {
             None
         } else {
-            status.and_then(|status| status.code())
+            status.code()
         },
-        passed: !timed_out
-            && !unexpected_reap
-            && status
-                .as_ref()
-                .is_some_and(std::process::ExitStatus::success),
-        stdout_sha256,
-        stderr_sha256,
+        passed: !timed_out && !unexpected_reap && status.success(),
+        stdout_sha256: Some(stdout_sha256),
+        stderr_sha256: Some(stderr_sha256),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn verify_gated(
+    store: &Store,
+    policy: ValidatedPolicy,
+) -> std::result::Result<serde_json::Value, VerifyError> {
+    use std::os::fd::AsFd;
+    if !policy.is_consistent() {
+        return Err(VerifyError::CommandFailed(
+            "validated policy changed before execution".into(),
+        ));
+    }
+    let policy_lock = FileLock::acquire_nofollow(
+        policy.policy_root.join(".espalier/locks"),
+        ".lock",
+        LockMode::Shared,
+        rhizome::lock::DEFAULT_LOCK_TIMEOUT,
+    )
+    .map_err(|error| {
+        VerifyError::Conflict(format!("acquiring policy store lock failed: {error}"))
+    })?;
+    let checked = validate_trusted_policy(
+        store,
+        &policy.id,
+        &policy.policy_root,
+        &policy.policy_ref,
+        Some(&policy.target_commit),
+        policy.cargo_vendor_dir.as_deref(),
+        true,
+        policy.timeout,
+    )?;
+    if checked.policy_commit != policy.policy_commit || checked.mode != policy.mode {
+        return Err(VerifyError::Conflict(
+            "validated policy changed before command execution".into(),
+        ));
+    }
+    drop(policy_lock);
+    let descriptors = open_target_descriptors(&policy.target_root)?;
+    let target_lock = FileLock::acquire_at_fd(
+        descriptors.locks.as_fd(),
+        ".lock",
+        LockMode::Exclusive,
+        rhizome::lock::DEFAULT_LOCK_TIMEOUT,
+    )
+    .map_err(|error| {
+        VerifyError::Conflict(format!("acquiring target store lock failed: {error}"))
+    })?;
+    let target_commit = git_text(&policy.target_root, &["rev-parse", "HEAD"])?;
+    if target_commit != policy.target_commit {
+        return Err(VerifyError::Conflict(
+            "target commit changed after policy validation".into(),
+        ));
+    }
+    let initial_dirty = worktree_dirty(&policy.target_root)?;
+    if !initial_dirty.is_empty() && !policy.allow_dirty {
+        return Err(VerifyError::Conflict(format!(
+            "target worktree is not clean: {}",
+            initial_dirty.join(", ")
+        )));
+    }
+    check_target_root_identity(&descriptors, &policy.target_root)?;
+    let (initial_hash, initial_snapshot_commit, initial_policy_hash) =
+        snapshot_target_gated(&policy.policy_root, &policy.policy_commit, store)?;
+    if initial_snapshot_commit != policy.target_commit {
+        return Err(VerifyError::Conflict(
+            "target commit changed before command execution".into(),
+        ));
+    }
+    drop(target_lock);
+
+    let temp = make_gated_tempdir()?;
+    let env = create_child_environment(&temp.0, &policy)?;
+    let cwd_fd = open_command_cwd(&descriptors, &policy)?;
+    let mut fresh = Vec::with_capacity(policy.commands.len());
+    let mut final_clean;
+    let mut post_execution_error = None;
+    for (index, command) in policy.commands.iter().enumerate() {
+        let result = match execute_gated_command(command, &policy, cwd_fd.as_fd(), &env) {
+            Ok(result) => result,
+            Err(error) => {
+                post_execution_error = Some(error.to_string());
+                fresh.push(Receipt {
+                    kind: kind_name(policy.kind).into(),
+                    id: policy.id.clone(),
+                    command: command.text.clone(),
+                    exit_code: None,
+                    timestamp: timestamp(),
+                    commit: Some(policy.target_commit.clone()),
+                    content_hash: initial_hash.clone(),
+                    status: "fail".into(),
+                    schema: 2,
+                    cwd: Some(policy.cwd.display().to_string()),
+                    stdout_sha256: None,
+                    stderr_sha256: None,
+                    allowed_by: command.allowed_by.clone(),
+                    working_tree_clean: None,
+                    policy_commit: Some(policy.policy_commit.clone()),
+                });
+                for remaining in &policy.commands[index + 1..] {
+                    fresh.push(Receipt {
+                        kind: kind_name(policy.kind).into(),
+                        id: policy.id.clone(),
+                        command: remaining.text.clone(),
+                        exit_code: None,
+                        timestamp: timestamp(),
+                        commit: Some(policy.target_commit.clone()),
+                        content_hash: initial_hash.clone(),
+                        status: "not_run".into(),
+                        schema: 2,
+                        cwd: Some(policy.cwd.display().to_string()),
+                        stdout_sha256: None,
+                        stderr_sha256: None,
+                        allowed_by: remaining.allowed_by.clone(),
+                        working_tree_clean: None,
+                        policy_commit: Some(policy.policy_commit.clone()),
+                    });
+                }
+                break;
+            }
+        };
+        let (after_hash, after_commit, after_policy_hash) =
+            match check_target_root_identity(&descriptors, &policy.target_root).and_then(|_| {
+                snapshot_target_gated(&policy.policy_root, &policy.policy_commit, store)
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    post_execution_error = Some(error.to_string());
+                    (initial_hash.clone(), String::new(), String::new())
+                }
+            };
+        final_clean = match worktree_dirty(&policy.target_root) {
+            Ok(changes) => changes.is_empty(),
+            Err(error) => {
+                post_execution_error = Some(error.to_string());
+                false
+            }
+        };
+        let stale = after_hash != initial_hash
+            || after_commit != policy.target_commit
+            || after_policy_hash != initial_policy_hash;
+        fresh.push(Receipt {
+            kind: kind_name(policy.kind).into(),
+            id: policy.id.clone(),
+            command: command.text.clone(),
+            exit_code: result.exit_code,
+            timestamp: timestamp(),
+            commit: Some(policy.target_commit.clone()),
+            content_hash: initial_hash.clone(),
+            status: if stale {
+                "stale"
+            } else if result.passed {
+                "pass"
+            } else {
+                "fail"
+            }
+            .into(),
+            schema: 2,
+            cwd: Some(policy.cwd.display().to_string()),
+            stdout_sha256: result.stdout_sha256,
+            stderr_sha256: result.stderr_sha256,
+            allowed_by: command.allowed_by.clone(),
+            working_tree_clean: Some(final_clean),
+            policy_commit: Some(policy.policy_commit.clone()),
+        });
+    }
+    let policy_valid = FileLock::acquire_nofollow(
+        policy.policy_root.join(".espalier/locks"),
+        ".lock",
+        LockMode::Shared,
+        rhizome::lock::DEFAULT_LOCK_TIMEOUT,
+    )
+    .ok()
+    .and_then(|_policy_lock| {
+        validate_trusted_policy(
+            store,
+            &policy.id,
+            &policy.policy_root,
+            &policy.policy_ref,
+            Some(&policy.target_commit),
+            policy.cargo_vendor_dir.as_deref(),
+            true,
+            policy.timeout,
+        )
+        .ok()
+    })
+    .is_some_and(|checked| {
+        checked.policy_commit == policy.policy_commit && checked.mode == policy.mode
+    });
+    let _target_lock = FileLock::acquire_at_fd(
+        descriptors.locks.as_fd(),
+        ".lock",
+        LockMode::Exclusive,
+        rhizome::lock::DEFAULT_LOCK_TIMEOUT,
+    )
+    .map_err(|error| {
+        VerifyError::Conflict(format!("reacquiring target store lock failed: {error}"))
+    })?;
+    let (final_hash, final_commit, final_policy_hash) =
+        match check_target_root_identity(&descriptors, &policy.target_root)
+            .and_then(|_| snapshot_target_gated(&policy.policy_root, &policy.policy_commit, store))
+        {
+            Ok(snapshot) => (Some(snapshot.0), Some(snapshot.1), Some(snapshot.2)),
+            Err(error) => {
+                post_execution_error.get_or_insert_with(|| error.to_string());
+                (None, None, None)
+            }
+        };
+    let final_dirty = match worktree_dirty(&policy.target_root) {
+        Ok(changes) => Some(changes),
+        Err(error) => {
+            post_execution_error.get_or_insert_with(|| error.to_string());
+            None
+        }
+    };
+    let is_fresh = final_commit.as_deref() == Some(policy.target_commit.as_str())
+        && final_policy_hash.as_deref() == Some(initial_policy_hash.as_str())
+        && final_hash.as_deref() == Some(initial_hash.as_str())
+        && final_dirty.as_ref() == Some(&initial_dirty)
+        && policy_valid;
+    final_clean = final_dirty.as_ref().is_some_and(Vec::is_empty);
+    for receipt in &mut fresh {
+        receipt.working_tree_clean = Some(final_clean);
+        if !is_fresh || final_hash.as_deref() != Some(receipt.content_hash.as_str()) {
+            receipt.status = "stale".into();
+        }
+    }
+    let mut all = read_receipts_at(descriptors.espalier.as_fd())?;
+    all.retain(|receipt| {
+        receipt.kind != kind_name(policy.kind)
+            || receipt.id != policy.id
+            || !fresh.iter().any(|new| new.command == receipt.command)
+    });
+    all.extend(fresh.iter().cloned());
+    write_receipts_at(descriptors.espalier.as_fd(), &all)?;
+    if let Some(error) = post_execution_error {
+        return Err(VerifyError::CommandFailed(format!(
+            "gated command evidence collection failed after persisting receipts: {error}"
+        )));
+    }
+    if fresh.is_empty() {
+        return Err(VerifyError::Conflict(
+            "gated verification did not run any acceptance commands".into(),
+        ));
+    }
+    if !is_fresh || fresh.iter().any(|receipt| receipt.status == "stale") {
+        return Err(VerifyError::Conflict(
+            "gated verification results are stale or target state changed during execution".into(),
+        ));
+    }
+    if !policy.allow_dirty && !final_clean {
+        return Err(VerifyError::Conflict(
+            "target worktree is dirty after gated verification".into(),
+        ));
+    }
+    if fresh.iter().any(|receipt| receipt.status != "pass") {
+        return Err(VerifyError::CommandFailed(
+            "one or more gated acceptance commands failed; receipts were persisted".into(),
+        ));
+    }
+    serde_json::to_value(VerifyReport {
+        id: policy.id,
+        kind: kind_name(policy.kind).into(),
+        status: "pass".into(),
+        receipts: fresh,
+    })
+    .map_err(|error| {
+        VerifyError::CommandFailed(format!("serializing verify report failed: {error}"))
     })
 }
 
@@ -2027,10 +2409,17 @@ pub(crate) fn verify_with_options(
             Some(timeout) => verify_with_timeout(store, id, Some(Duration::from_secs(timeout))),
             None => verify(store, id),
         },
-        VerifyMode::V1Gated | VerifyMode::V2Gated => Err(VerifyError::CommandFailed(format!(
-            "{mode:?} command execution is disabled in this pass"
-        ))
-        .into()),
+        VerifyMode::V1Gated | VerifyMode::V2Gated => {
+            #[cfg(target_os = "linux")]
+            {
+                verify_gated(store, policy.expect("gated mode has validated policy"))
+                    .map_err(Into::into)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err(VerifyError::Usage("linux-only gated verification".into()).into())
+            }
+        }
     }
 }
 
