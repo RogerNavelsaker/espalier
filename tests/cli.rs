@@ -1,3 +1,4 @@
+use rhizome::verify::VerifyReport;
 use serde_json::Value;
 use std::{fs, path::PathBuf, process::Command};
 
@@ -441,7 +442,7 @@ fn verification_uses_shared_report_and_preserves_schema_two_receipts() {
 
     let receipt_path = root.join(".espalier/receipts.jsonl");
     let v2_receipt = serde_json::json!({
-        "kind": "spec", "id": "minimal-draft", "command": "cmd: legacy", "exit_code": 0,
+        "kind": "spec", "id": "auth-refresh", "command": "cmd: true", "exit_code": 0,
         "timestamp": "2026-01-02T03:04:05Z", "commit": null, "content_hash": "old", "status": "pass",
         "schema": 2, "cwd": "tests", "stdout_sha256": "abc", "stderr_sha256": null,
         "allowed_by": ["test"], "working_tree_clean": true, "policy_commit": "policy"
@@ -450,12 +451,27 @@ fn verification_uses_shared_report_and_preserves_schema_two_receipts() {
         "kind": "plan", "id": "elsewhere", "command": "cmd: keep", "exit_code": 0,
         "timestamp": "2026-01-02T03:04:05Z", "commit": null, "content_hash": "unrelated", "status": "pass"
     });
-    fs::write(&receipt_path, format!("{}\n{}\n", v2_receipt, unrelated)).unwrap();
+    let matching_v1_receipt = serde_json::json!({
+        "kind": "spec", "id": "auth-refresh", "command": "cmd: true", "exit_code": 0,
+        "timestamp": "2026-01-02T03:04:05Z", "commit": null, "content_hash": "old", "status": "pass"
+    });
+    fs::write(
+        &receipt_path,
+        format!("{}\n{}\n{}\n", v2_receipt, matching_v1_receipt, unrelated),
+    )
+    .unwrap();
 
-    let report = run(&root, &["verify", "auth-refresh", "--format", "json"]);
-    assert_eq!(report["id"], "auth-refresh");
-    assert_eq!(report["status"], "pass");
-    assert!(report["receipts"][0].get("schema").is_none());
+    let report_json = run(&root, &["verify", "auth-refresh", "--format", "json"]);
+    let report: VerifyReport = serde_json::from_value(report_json.clone()).unwrap();
+    assert_eq!(report.id, "auth-refresh");
+    assert_eq!(report.status, "pass");
+    assert_eq!(report.receipts.len(), 1);
+    assert_eq!(report.receipts[0].schema, 1);
+    let serialized = serde_json::to_string(&report).unwrap();
+    let decoded: VerifyReport = serde_json::from_str(&serialized).unwrap();
+    let round_trip = serde_json::to_value(decoded).unwrap();
+    assert_eq!(round_trip, report_json);
+    assert!(report_json["receipts"][0].get("schema").is_none());
     let lines = fs::read_to_string(&receipt_path).unwrap();
     let stored: Vec<Value> = lines
         .lines()
@@ -467,6 +483,23 @@ fn verification_uses_shared_report_and_preserves_schema_two_receipts() {
     assert_eq!(preserved["allowed_by"], serde_json::json!(["test"]));
     assert_eq!(preserved["policy_commit"], "policy");
     assert!(stored.iter().any(|r| r["id"] == "elsewhere"));
+    assert_eq!(
+        stored
+            .iter()
+            .filter(|r| r["kind"] == "spec" && r["id"] == "auth-refresh")
+            .count(),
+        2
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|r| r["id"] == "auth-refresh" && r["schema"] == 2)
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|r| r["id"] == "auth-refresh" && r.get("schema").is_none())
+    );
     let _ = fs::remove_dir_all(root);
 }
 
