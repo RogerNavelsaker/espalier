@@ -287,10 +287,8 @@ pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
     ensure_tracked(store, "receipts.jsonl")?;
     let path = store.dir().join("receipts.jsonl");
     let existing: Vec<Receipt> = records(&path)?;
-    let mut all: Vec<Receipt> = existing
-        .into_iter()
-        .filter(|r| r.kind != kind_name(kind) || r.id != id)
-        .collect();
+    let mut all = existing;
+    all.retain(|r| r.kind != kind_name(kind) || r.id != id || r.schema >= 2);
     all.extend(new.iter().cloned());
     save(&path, &all)?;
     let report = VerifyReport {
