@@ -280,6 +280,83 @@ pub(crate) struct VerifyOptions {
     pub cargo_vendor_dir: Option<PathBuf>,
 }
 
+#[derive(Clone)]
+struct TicketPolicy {
+    schema: u64,
+    cwd: PathBuf,
+    allow: Vec<Vec<String>>,
+    bind_commit: bool,
+}
+
+#[derive(Clone)]
+struct ValidatedCommand {
+    text: String,
+    argv: Option<Vec<String>>,
+    allowed_by: Option<Vec<String>>,
+}
+
+#[derive(Clone)]
+struct ValidatedPolicy {
+    mode: VerifyMode,
+    kind: Kind,
+    policy_ref: String,
+    policy_commit: String,
+    target_commit: String,
+    commit_binding_required: bool,
+    allow_dirty: bool,
+    target_dirty: bool,
+    timeout: Duration,
+    ticket: Option<TicketPolicy>,
+    cwd: PathBuf,
+    cargo_vendor_dir: Option<PathBuf>,
+    commands: Vec<ValidatedCommand>,
+}
+
+impl ValidatedPolicy {
+    fn is_consistent(&self) -> bool {
+        !self.policy_commit.is_empty()
+            && !self.target_commit.is_empty()
+            && self.cwd.is_absolute()
+            && !self.timeout.is_zero()
+            && !self.policy_ref.is_empty()
+            && self
+                .cargo_vendor_dir
+                .as_ref()
+                .is_none_or(|path| path.is_absolute())
+            && (self.allow_dirty || !self.target_dirty)
+            && match (&self.mode, &self.ticket) {
+                (VerifyMode::V2Gated, Some(ticket)) => {
+                    ticket.schema == 2
+                        && !ticket.cwd.as_os_str().is_empty()
+                        && !ticket.allow.is_empty()
+                        && self.commit_binding_required == ticket.bind_commit
+                        && self.commands.iter().all(|command| {
+                            command.argv.as_ref().is_some_and(|argv| {
+                                command.allowed_by.as_ref().is_some_and(|prefix| {
+                                    argv.starts_with(prefix) && ticket.allow.contains(prefix)
+                                })
+                            })
+                        })
+                }
+                (VerifyMode::V1Gated, None) => {
+                    self.commit_binding_required
+                        && self
+                            .commands
+                            .iter()
+                            .all(|command| command.argv.is_none() && command.allowed_by.is_none())
+                }
+                _ => false,
+            }
+            && self.commands.iter().all(|command| !command.text.is_empty())
+            && self.commands.iter().enumerate().all(|(index, command)| {
+                self.commands[..index]
+                    .iter()
+                    .all(|previous| previous.text != command.text)
+            })
+            && matches!(self.kind, Kind::Spec | Kind::Plan)
+    }
+}
+
 fn verify_git(
     root: &Path,
     args: &[&str],
@@ -356,6 +433,28 @@ fn git_common_dir(root: &Path) -> std::result::Result<PathBuf, VerifyError> {
     fs::canonicalize(&path).map_err(|error| {
         VerifyError::CommandFailed(format!("canonicalizing git common directory: {error}"))
     })
+}
+
+fn worktree_dirty(root: &Path) -> std::result::Result<Vec<String>, VerifyError> {
+    let output = git_text(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    )?;
+    Ok(output
+        .lines()
+        .filter(|line| {
+            let path = line.get(3..).unwrap_or_default();
+            let status = line.get(..2).unwrap_or_default();
+            !((status == "??" || status == "!!")
+                && (path == ".espalier" || path.starts_with(".espalier/")))
+        })
+        .map(str::to_owned)
+        .collect())
 }
 
 fn preflight_git_hygiene(root: &Path) -> std::result::Result<(), VerifyError> {
@@ -480,13 +579,308 @@ fn preflight_git_hygiene(root: &Path) -> std::result::Result<(), VerifyError> {
     Ok(())
 }
 
+fn validate_cargo_argv(argv: &[String], context: &str) -> std::result::Result<(), VerifyError> {
+    if argv.is_empty() || argv.iter().any(String::is_empty) {
+        return Err(VerifyError::Usage(format!("empty argument in {context}")));
+    }
+    if argv[0].contains('/') || argv[0].contains('\\') {
+        return Err(VerifyError::Usage(format!(
+            "{context} executable must be a bare command name"
+        )));
+    }
+    if argv[0] == "cargo" {
+        if argv.len() < 2
+            || !["test", "check", "clippy", "doc", "bench"].contains(&argv[1].as_str())
+        {
+            return Err(VerifyError::Usage(format!(
+                "{context} cargo entry requires an approved explicit subcommand"
+            )));
+        }
+        if argv[1].starts_with('+') {
+            return Err(VerifyError::Usage(format!(
+                "{context} cargo toolchain selectors are not allowed"
+            )));
+        }
+        for arg in &argv[1..] {
+            if arg.starts_with("-C")
+                || arg.starts_with("-Z")
+                || [
+                    "--lockfile-path",
+                    "--config",
+                    "--manifest-path",
+                    "--target-dir",
+                    "--artifact-dir",
+                    "--open",
+                ]
+                .iter()
+                .any(|option| arg == option || arg.starts_with(&format!("{option}=")))
+            {
+                return Err(VerifyError::Usage(format!(
+                    "{context} cargo option '{arg}' is not allowed"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_v2_command(command: &str) -> std::result::Result<Vec<String>, VerifyError> {
+    let mut argv = Vec::new();
+    let mut token = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for ch in command.chars() {
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else if ch == '\\' {
+                return Err(VerifyError::Usage(
+                    "backslash escapes are not allowed in schema-2 commands".into(),
+                ));
+            } else {
+                token.push(ch);
+            }
+            continue;
+        }
+        if ch == '\\' {
+            return Err(VerifyError::Usage(
+                "backslashes are not allowed in schema-2 commands".into(),
+            ));
+        }
+        if ch == '\n' || ch == '\r' {
+            return Err(VerifyError::Usage(
+                "newlines are not allowed in schema-2 commands".into(),
+            ));
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            started = true;
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            if started {
+                if token.is_empty() {
+                    return Err(VerifyError::Usage(
+                        "empty arguments are not allowed in schema-2 commands".into(),
+                    ));
+                }
+                argv.push(std::mem::take(&mut token));
+                started = false;
+            }
+            continue;
+        }
+        if ";|&$`<>(){}*~#".contains(ch) {
+            return Err(VerifyError::Usage(format!(
+                "shell metacharacter '{ch}' is not allowed in schema-2 commands"
+            )));
+        }
+        token.push(ch);
+        started = true;
+    }
+    if quote.is_some() {
+        return Err(VerifyError::Usage(
+            "unclosed quote in schema-2 command".into(),
+        ));
+    }
+    if started {
+        if token.is_empty() {
+            return Err(VerifyError::Usage(
+                "empty arguments are not allowed in schema-2 commands".into(),
+            ));
+        }
+        argv.push(token);
+    }
+    if argv.is_empty() {
+        return Err(VerifyError::Usage(
+            "empty schema-2 acceptance command".into(),
+        ));
+    }
+    validate_cargo_argv(&argv, "command")?;
+    Ok(argv)
+}
+
+fn validate_policy_cwd(target_root: &Path, cwd: &str) -> std::result::Result<PathBuf, VerifyError> {
+    let relative = Path::new(cwd);
+    if relative.is_absolute()
+        || cwd.chars().any(char::is_control)
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(VerifyError::Usage(
+            "ticket cwd must be a relative path inside the target worktree".into(),
+        ));
+    }
+    let mut path = target_root.to_path_buf();
+    for component in relative.components() {
+        if let std::path::Component::Normal(name) = component {
+            path.push(name);
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    VerifyError::NotFound(format!("ticket cwd '{}' does not exist", path.display()))
+                } else {
+                    VerifyError::CommandFailed(format!("checking ticket cwd: {error}"))
+                }
+            })?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(VerifyError::Usage(format!(
+                    "ticket cwd component '{}' must be a real directory",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let canonical = fs::canonicalize(&path).map_err(|error| {
+        VerifyError::CommandFailed(format!("canonicalizing ticket cwd: {error}"))
+    })?;
+    if !canonical.starts_with(target_root) {
+        return Err(VerifyError::Usage(
+            "ticket cwd escapes the target worktree".into(),
+        ));
+    }
+    let mut ancestor = canonical.as_path();
+    loop {
+        for name in [
+            ".cargo/config",
+            ".cargo/config.toml",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+        ] {
+            if ancestor.join(name).exists() {
+                return Err(VerifyError::Conflict(format!(
+                    "gated target ancestor contains {name}"
+                )));
+            }
+        }
+        if ancestor == target_root {
+            break;
+        }
+        ancestor = ancestor.parent().ok_or_else(|| {
+            VerifyError::Usage("ticket cwd is outside the target worktree".into())
+        })?;
+    }
+    Ok(canonical)
+}
+
+fn validate_vendor_dir(
+    vendor: &Path,
+    target_root: &Path,
+    policy_root: &Path,
+) -> std::result::Result<PathBuf, VerifyError> {
+    if vendor.to_string_lossy().chars().any(char::is_control) {
+        return Err(VerifyError::Usage(
+            "--cargo-vendor-dir must not contain control characters".into(),
+        ));
+    }
+    let absolute = if vendor.is_absolute() {
+        vendor.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| VerifyError::Usage(format!("cannot resolve vendor path: {error}")))?
+            .join(vendor)
+    };
+    if absolute
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(VerifyError::Usage(
+            "--cargo-vendor-dir must not contain parent-directory components".into(),
+        ));
+    }
+    let mut cursor = PathBuf::new();
+    for component in absolute.components() {
+        cursor.push(component.as_os_str());
+        let metadata = fs::symlink_metadata(&cursor)
+            .map_err(|error| VerifyError::Usage(format!("invalid --cargo-vendor-dir: {error}")))?;
+        if metadata.file_type().is_symlink() {
+            return Err(VerifyError::Usage(
+                "--cargo-vendor-dir must not contain symlink components".into(),
+            ));
+        }
+    }
+    let canonical = fs::canonicalize(&absolute)
+        .map_err(|error| VerifyError::Usage(format!("invalid --cargo-vendor-dir: {error}")))?;
+    if !canonical.is_dir() {
+        return Err(VerifyError::Usage(
+            "--cargo-vendor-dir must name a directory".into(),
+        ));
+    }
+    for root in [target_root, policy_root] {
+        if canonical == root || canonical.starts_with(root) || root.starts_with(&canonical) {
+            return Err(VerifyError::Usage(
+                "--cargo-vendor-dir must be disjoint from target and policy repositories".into(),
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
+fn approved_ticket_executable(name: &str) -> bool {
+    ["cargo", "true", "false", "echo", "test"].contains(&name)
+}
+
+fn parse_ticket_policy(
+    ticket: &serde_json::Value,
+) -> std::result::Result<(String, Vec<Vec<String>>, bool), VerifyError> {
+    let cwd = match ticket.get("cwd") {
+        None => ".",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| VerifyError::Usage("ticket cwd must be a string".into()))?,
+    };
+    let raw_allow = ticket
+        .get("allow")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| VerifyError::Usage("ticket allow must be an array".into()))?;
+    if raw_allow.is_empty() {
+        return Err(VerifyError::Usage("ticket allow must not be empty".into()));
+    }
+    let mut allow = Vec::with_capacity(raw_allow.len());
+    for item in raw_allow {
+        let values = item
+            .as_array()
+            .ok_or_else(|| VerifyError::Usage("ticket allow entries must be argv arrays".into()))?;
+        let argv = values
+            .iter()
+            .map(|value| {
+                value.as_str().map(str::to_owned).ok_or_else(|| {
+                    VerifyError::Usage("ticket allow argv values must be strings".into())
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        validate_cargo_argv(&argv, "ticket allow entry")?;
+        if !approved_ticket_executable(&argv[0]) {
+            return Err(VerifyError::Usage(format!(
+                "ticket allow executable '{}' is not approved",
+                argv[0]
+            )));
+        }
+        allow.push(argv);
+    }
+    let bind_commit = match ticket.get("bind_commit") {
+        None => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| VerifyError::Usage("ticket bind_commit must be boolean".into()))?,
+    };
+    Ok((cwd.to_owned(), allow, bind_commit))
+}
+
 fn validate_trusted_policy(
     target_store: &Store,
     id: &str,
     spec_root: &Path,
     policy_ref: &str,
     require_commit: Option<&str>,
-) -> std::result::Result<VerifyMode, VerifyError> {
+    cargo_vendor_dir: Option<&Path>,
+    allow_dirty: bool,
+    timeout: Duration,
+) -> std::result::Result<ValidatedPolicy, VerifyError> {
     if !cfg!(target_os = "linux") {
         return Err(VerifyError::Usage("linux-only gated verification".into()));
     }
@@ -505,6 +899,15 @@ fn validate_trusted_policy(
 
     preflight_git_hygiene(&target_root)?;
     preflight_git_hygiene(&policy_root)?;
+
+    let target_changes = worktree_dirty(&target_root)?;
+    let target_dirty = !target_changes.is_empty();
+    if target_dirty && !allow_dirty {
+        return Err(VerifyError::Conflict(format!(
+            "target worktree is not clean: {}",
+            target_changes.join(", ")
+        )));
+    }
 
     let git_version = git_text(&policy_root, &["--version"])?;
     let version = git_version
@@ -546,18 +949,43 @@ fn validate_trusted_policy(
             "target and policy repositories must have distinct git common directories".into(),
         ));
     }
-    if !([
-        "refs/remotes/origin/main",
-        "refs/remotes/origin/master",
-        "refs/remotes/upstream/main",
-        "refs/remotes/upstream/master",
-    ]
-    .contains(&policy_ref))
-        && !(policy_ref.len() == 40 && policy_ref.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
+    let policy_ref_is_commit = policy_ref.len() == 40
+        && policy_ref
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    let policy_ref_is_hex =
+        policy_ref.len() == 40 && policy_ref.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if policy_ref_is_hex && !policy_ref_is_commit {
         return Err(VerifyError::Usage(
-            "--policy-ref must be a full trusted remote ref or 40-character commit SHA".into(),
+            "--policy-ref commit IDs must use lowercase hexadecimal".into(),
         ));
+    }
+    if !policy_ref_is_commit {
+        if !policy_ref.starts_with("refs/remotes/")
+            || policy_ref.starts_with('-')
+            || !verify_git(&policy_root, &["check-ref-format", policy_ref])?
+                .status
+                .success()
+        {
+            return Err(VerifyError::Usage(
+                "--policy-ref must be a full refs/remotes/ ref or lowercase 40-character commit SHA".into(),
+            ));
+        }
+        let symbolic = git_text(
+            &policy_root,
+            &[
+                "rev-parse",
+                "--symbolic-full-name",
+                "--verify",
+                "--end-of-options",
+                policy_ref,
+            ],
+        )?;
+        if !symbolic.starts_with("refs/remotes/") || symbolic != policy_ref {
+            return Err(VerifyError::Usage(
+                "--policy-ref must resolve to the exact full remote-tracking ref".into(),
+            ));
+        }
     }
     let policy_commit = git_text(
         &policy_root,
@@ -568,7 +996,11 @@ fn validate_trusted_policy(
             &format!("{policy_ref}^{{commit}}"),
         ],
     )?;
-    if policy_commit.len() != 40 || !policy_commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if policy_commit.len() != 40
+        || !policy_commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
         return Err(VerifyError::Conflict(
             "policy ref did not resolve to a SHA-1 commit".into(),
         ));
@@ -578,14 +1010,12 @@ fn validate_trusted_policy(
             "spec-root HEAD != {policy_ref}; update the trusted policy checkout before verify"
         )));
     }
-    let policy_status = git_text(
-        &policy_root,
-        &["status", "--porcelain", "--untracked-files=all"],
-    )?;
-    if !policy_status.is_empty() {
-        return Err(VerifyError::Conflict(
-            "trusted policy checkout is not clean".into(),
-        ));
+    let policy_changes = worktree_dirty(&policy_root)?;
+    if !policy_changes.is_empty() {
+        return Err(VerifyError::Conflict(format!(
+            "trusted policy checkout is not clean: {}",
+            policy_changes.join(", ")
+        )));
     }
     let refs = git_text(
         &policy_root,
@@ -631,13 +1061,26 @@ fn validate_trusted_policy(
         )));
     }
 
+    let target_commit = git_text(&target_root, &["rev-parse", "HEAD"])?;
+    if target_commit.len() != 40
+        || !target_commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(VerifyError::Conflict(
+            "target HEAD did not resolve to a lowercase SHA-1 commit".into(),
+        ));
+    }
     if let Some(required) = require_commit {
-        if required.len() != 40 || !required.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if required.len() != 40
+            || !required
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
             return Err(VerifyError::Usage(
-                "--require-commit must be a 40-character SHA-1 commit".into(),
+                "--require-commit must be a lowercase 40-character SHA-1 commit".into(),
             ));
         }
-        let target_commit = git_text(&target_root, &["rev-parse", "HEAD"])?;
         if target_commit != required {
             return Err(VerifyError::Conflict(format!(
                 "target HEAD {target_commit} does not match --require-commit {required}"
@@ -646,6 +1089,7 @@ fn validate_trusted_policy(
     }
 
     let mut matching = Vec::new();
+    let mut policy_specs = Vec::new();
     for path in [".espalier/specs.jsonl", ".espalier/plans.jsonl"] {
         let output = verify_git(&policy_root, &["show", &format!("{policy_commit}:{path}")])?;
         if !output.status.success() {
@@ -669,8 +1113,14 @@ fn validate_trusted_policy(
             let record: serde_json::Value = serde_json::from_str(line).map_err(|error| {
                 VerifyError::Usage(format!("malformed committed policy file {path}: {error}"))
             })?;
+            let kind = if path.ends_with("specs.jsonl") {
+                policy_specs.push(record.clone());
+                Kind::Spec
+            } else {
+                Kind::Plan
+            };
             if record["id"] == id {
-                matching.push(record);
+                matching.push((kind, record));
             }
         }
     }
@@ -684,7 +1134,19 @@ fn validate_trusted_policy(
             "ambiguous artifact id '{id}' in policy commit {policy_commit}"
         )));
     }
-    let (mode, commit_binding_required) = if let Some(ticket) = matching[0].get("ticket") {
+    let (kind, artifact) = matching.remove(0);
+    let linked_spec = if matches!(kind, Kind::Plan) {
+        artifact
+            .get("spec")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|spec_id| policy_specs.iter().find(|spec| spec["id"] == spec_id))
+    } else {
+        None
+    };
+    let ticket_value = artifact
+        .get("ticket")
+        .or_else(|| linked_spec.and_then(|spec| spec.get("ticket")));
+    let (mode, ticket, commit_binding_required) = if let Some(ticket) = ticket_value {
         if !ticket.is_object() {
             return Err(VerifyError::Usage(
                 "malformed policy ticket metadata".into(),
@@ -696,22 +1158,124 @@ fn validate_trusted_policy(
                 "unsupported ticket schema; use schema 2".into(),
             ));
         }
+        let (cwd_text, allow, bind_commit) = parse_ticket_policy(ticket)?;
         (
             VerifyMode::V2Gated,
-            ticket
-                .get("bind_commit")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true),
+            Some((cwd_text, allow, bind_commit)),
+            bind_commit,
         )
     } else {
-        (VerifyMode::V1Gated, true)
+        (VerifyMode::V1Gated, None, true)
     };
     if commit_binding_required && require_commit.is_none() {
         return Err(VerifyError::Conflict(
             "gated verification requires --require-commit".into(),
         ));
     }
-    Ok(mode)
+    let command_source = if matches!(kind, Kind::Spec) {
+        Some(&artifact)
+    } else {
+        linked_spec
+    };
+    let mut command_texts: Vec<String> = Vec::new();
+    if let Some(spec) = command_source
+        && let Some(acceptance) = spec.get("acceptance")
+    {
+        let acceptance = acceptance
+            .as_array()
+            .ok_or_else(|| VerifyError::Usage("policy acceptance must be an array".into()))?;
+        for item in acceptance {
+            let line = item.as_str().ok_or_else(|| {
+                VerifyError::Usage("policy acceptance entries must be strings".into())
+            })?;
+            if let Some(command) = line.strip_prefix("cmd:") {
+                let command = command.trim();
+                if command.is_empty() {
+                    return Err(VerifyError::Usage(
+                        "empty machine-checkable acceptance command".into(),
+                    ));
+                }
+                if !command_texts.iter().any(|existing| existing == command) {
+                    command_texts.push(command.to_owned());
+                }
+            }
+        }
+    }
+    let (cwd, ticket, cargo_vendor_dir, commands) =
+        if let Some((cwd_text, allow, bind_commit)) = ticket {
+            let cwd = validate_policy_cwd(&target_root, &cwd_text)?;
+            let mut commands = Vec::with_capacity(command_texts.len());
+            let mut has_cargo = false;
+            for text in command_texts {
+                let argv = parse_v2_command(&text)?;
+                let allowed_by = allow
+                    .iter()
+                    .find(|prefix| argv.starts_with(prefix.as_slice()))
+                    .ok_or_else(|| {
+                        VerifyError::Usage(format!(
+                            "acceptance command '{}' is not allowed by ticket.allow",
+                            text
+                        ))
+                    })?
+                    .clone();
+                has_cargo |= argv[0] == "cargo";
+                commands.push(ValidatedCommand {
+                    text,
+                    argv: Some(argv),
+                    allowed_by: Some(allowed_by),
+                });
+            }
+            if has_cargo && cargo_vendor_dir.is_none() {
+                return Err(VerifyError::Usage(
+                    "v2-gated cargo execution requires --cargo-vendor-dir".into(),
+                ));
+            }
+            let cargo_vendor_dir = cargo_vendor_dir
+                .map(|vendor| validate_vendor_dir(vendor, &target_root, &policy_root))
+                .transpose()?;
+            let ticket = TicketPolicy {
+                schema: 2,
+                cwd: cwd.clone(),
+                allow,
+                bind_commit,
+            };
+            (cwd, Some(ticket), cargo_vendor_dir, commands)
+        } else {
+            let cwd = validate_policy_cwd(&target_root, ".")?;
+            let cargo_vendor_dir = cargo_vendor_dir
+                .map(|vendor| validate_vendor_dir(vendor, &target_root, &policy_root))
+                .transpose()?;
+            let commands = command_texts
+                .into_iter()
+                .map(|text| ValidatedCommand {
+                    text,
+                    argv: None,
+                    allowed_by: None,
+                })
+                .collect();
+            (cwd, None, cargo_vendor_dir, commands)
+        };
+    let result = ValidatedPolicy {
+        mode,
+        kind,
+        policy_ref: policy_ref.to_owned(),
+        policy_commit,
+        target_commit,
+        commit_binding_required,
+        allow_dirty,
+        target_dirty,
+        timeout,
+        ticket,
+        cwd,
+        cargo_vendor_dir,
+        commands,
+    };
+    if !result.is_consistent() {
+        return Err(VerifyError::CommandFailed(
+            "internal validated policy invariant failed".into(),
+        ));
+    }
+    Ok(result)
 }
 
 pub(crate) fn verify_with_options(
@@ -732,7 +1296,7 @@ pub(crate) fn verify_with_options(
             VerifyError::Usage("--policy-ref cannot be used without --spec-root".into()).into(),
         );
     }
-    let mode = if gated_options {
+    let policy = if gated_options {
         let Some(spec_root) = options.spec_root.as_deref() else {
             return Err(
                 VerifyError::Usage("gated verification requires --spec-root".into()).into(),
@@ -743,21 +1307,26 @@ pub(crate) fn verify_with_options(
                 VerifyError::Usage("gated verification requires --policy-ref".into()).into(),
             );
         };
-        validate_trusted_policy(
+        Some(validate_trusted_policy(
             store,
             id,
             spec_root,
             policy_ref,
             options.require_commit.as_deref(),
-        )?
+            options.cargo_vendor_dir.as_deref(),
+            options.allow_dirty,
+            Duration::from_secs(options.timeout.unwrap_or(600)),
+        )?)
     } else {
-        VerifyMode::V1Ungated
+        None
     };
+    let mode = policy
+        .as_ref()
+        .map(|validated| validated.mode)
+        .unwrap_or(VerifyMode::V1Ungated);
     match mode {
         VerifyMode::V1Ungated => match options.timeout {
-            Some(timeout) => {
-                verify_with_timeout(store, id, Some(Duration::from_secs(timeout)), true)
-            }
+            Some(timeout) => verify_with_timeout(store, id, Some(Duration::from_secs(timeout))),
             None => verify(store, id),
         },
         VerifyMode::V1Gated | VerifyMode::V2Gated => Err(VerifyError::CommandFailed(format!(
@@ -768,17 +1337,16 @@ pub(crate) fn verify_with_options(
 }
 
 pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
-    verify_with_timeout(store, id, None, true)
+    verify_with_timeout(store, id, None)
 }
 
 fn verify_with_timeout(
     store: &Store,
     id: &str,
     timeout: Option<Duration>,
-    inspect_ungated_ticket: bool,
 ) -> Result<serde_json::Value> {
     let _lock = store.lock()?;
-    if inspect_ungated_ticket {
+    {
         for kind in [Kind::Spec, Kind::Plan] {
             let values: Vec<serde_json::Value> =
                 records(&store.path(kind, "")).map_err(|error| {
@@ -962,6 +1530,69 @@ pub(crate) fn attach(
         save(&path, &links)?;
     }
     Ok(serde_json::json!({"attachment":link}))
+}
+
+#[cfg(test)]
+mod verify_policy_tests {
+    use super::*;
+
+    #[test]
+    fn schema_two_parser_is_shell_free_and_preserves_quoted_arguments() {
+        assert_eq!(
+            parse_v2_command("echo 'two words'").unwrap(),
+            vec!["echo", "two words"]
+        );
+        for command in [
+            "echo ok; true",
+            "echo > file",
+            "echo\\unsafe",
+            "echo 'unfinished",
+        ] {
+            assert!(parse_v2_command(command).is_err(), "accepted {command:?}");
+        }
+    }
+
+    #[test]
+    fn cargo_policy_rejects_unsafe_flags_and_unapproved_tools() {
+        for command in [
+            "cargo",
+            "cargo +stable test",
+            "cargo test --config=x",
+            "cargo test -C/worktree",
+            "cargo test -Zfoo",
+        ] {
+            assert!(parse_v2_command(command).is_err(), "accepted {command:?}");
+        }
+        let unsafe_allow = serde_json::json!({"allow": [["sh", "-c"]]});
+        assert!(parse_ticket_policy(&unsafe_allow).is_err());
+        let invalid_vendor_argv = vec!["cargo".to_owned(), "test".to_owned(), "--open".to_owned()];
+        assert!(validate_cargo_argv(&invalid_vendor_argv, "test").is_err());
+        let defaults = serde_json::json!({"allow": [["true"]]});
+        let (cwd, allow, bind_commit) = parse_ticket_policy(&defaults).unwrap();
+        assert_eq!(cwd, ".");
+        assert_eq!(allow, vec![vec!["true"]]);
+        assert!(bind_commit);
+    }
+
+    #[test]
+    fn policy_paths_are_contained_and_vendor_roots_are_disjoint() {
+        let target = tempfile::tempdir().unwrap();
+        let policy = tempfile::tempdir().unwrap();
+        let vendor = tempfile::tempdir().unwrap();
+        std::fs::create_dir(target.path().join("project")).unwrap();
+        let target_root = std::fs::canonicalize(target.path()).unwrap();
+        assert_eq!(
+            validate_policy_cwd(&target_root, "project").unwrap(),
+            target_root.join("project")
+        );
+        assert!(validate_policy_cwd(&target_root, "../outside").is_err());
+        assert!(matches!(
+            validate_policy_cwd(&target_root, "missing"),
+            Err(VerifyError::NotFound(_))
+        ));
+        assert!(validate_vendor_dir(vendor.path(), &target_root, policy.path()).is_ok());
+        assert!(validate_vendor_dir(target.path(), &target_root, policy.path()).is_err());
+    }
 }
 pub(crate) fn check_seeds(store: &Store) -> Result<Vec<String>> {
     let path = store.root.join(".seeds/issues.jsonl");
