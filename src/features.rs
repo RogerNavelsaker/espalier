@@ -1,6 +1,32 @@
 use super::*;
 use rhizome::verify::{Receipt, VerifyReport};
-use std::{collections::BTreeSet, process::Command};
+use std::{
+    collections::BTreeSet,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug)]
+pub(crate) enum VerifyError {
+    Usage(String),
+    NotFound(String),
+    Conflict(String),
+    CommandFailed(String),
+}
+
+impl std::fmt::Display for VerifyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Usage(message)
+            | Self::NotFound(message)
+            | Self::Conflict(message)
+            | Self::CommandFailed(message) => message,
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for VerifyError {}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -238,6 +264,13 @@ fn status(receipt: Option<&Receipt>, hash: &str) -> &'static str {
         Some(_) => "fail",
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyMode {
+    V1Ungated,
+    V1Gated,
+    V2Gated,
+}
+
 pub(crate) struct VerifyOptions {
     pub spec_root: Option<PathBuf>,
     pub policy_ref: Option<String>,
@@ -247,56 +280,372 @@ pub(crate) struct VerifyOptions {
     pub cargo_vendor_dir: Option<PathBuf>,
 }
 
+fn verify_git(
+    root: &Path,
+    args: &[&str],
+) -> std::result::Result<std::process::Output, VerifyError> {
+    let mut command = Command::new("git");
+    command
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
+        .arg(root)
+        .args(args);
+    command.output().map_err(|error| {
+        VerifyError::CommandFailed(format!("running git in {}: {error}", root.display()))
+    })
+}
+
+fn git_text(root: &Path, args: &[&str]) -> std::result::Result<String, VerifyError> {
+    let output = verify_git(root, args)?;
+    if !output.status.success() {
+        return Err(VerifyError::Conflict(format!(
+            "git {} failed in {}: {}",
+            args.join(" "),
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    String::from_utf8(output.stdout)
+        .map(|value| value.trim().to_owned())
+        .map_err(|error| VerifyError::CommandFailed(format!("git output was not UTF-8: {error}")))
+}
+
+fn git_common_dir(root: &Path) -> std::result::Result<PathBuf, VerifyError> {
+    let value = git_text(root, &["rev-parse", "--git-common-dir"])?;
+    let path = PathBuf::from(value);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    fs::canonicalize(&path).map_err(|error| {
+        VerifyError::CommandFailed(format!("canonicalizing git common directory: {error}"))
+    })
+}
+
+fn validate_trusted_policy(
+    target_store: &Store,
+    id: &str,
+    spec_root: &Path,
+    policy_ref: &str,
+    require_commit: Option<&str>,
+) -> std::result::Result<VerifyMode, VerifyError> {
+    let target_root = fs::canonicalize(&target_store.root)
+        .map_err(|error| VerifyError::Usage(format!("invalid target root: {error}")))?;
+    let policy_root = fs::canonicalize(spec_root)
+        .map_err(|error| VerifyError::Usage(format!("invalid --spec-root: {error}")))?;
+    if policy_root == target_root
+        || policy_root.starts_with(&target_root)
+        || target_root.starts_with(&policy_root)
+    {
+        return Err(VerifyError::Usage(
+            "--spec-root and target worktree must be separate, non-nested repositories".into(),
+        ));
+    }
+
+    let git_version = git_text(&policy_root, &["--version"])?;
+    let version = git_version
+        .split_whitespace()
+        .nth(2)
+        .and_then(|value| {
+            value
+                .split('.')
+                .take(2)
+                .map(str::parse::<u32>)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()
+        })
+        .filter(|parts| parts.len() == 2)
+        .ok_or_else(|| VerifyError::CommandFailed(format!("could not parse {git_version}")))?;
+    if version[0] < 2 || (version[0] == 2 && version[1] < 40) {
+        return Err(VerifyError::CommandFailed(
+            "gated verification requires git 2.40 or newer".into(),
+        ));
+    }
+    let target_git_root = git_text(&target_root, &["rev-parse", "--show-toplevel"])?;
+    let policy_git_root = git_text(&policy_root, &["rev-parse", "--show-toplevel"])?;
+    if fs::canonicalize(target_git_root).ok().as_deref() != Some(target_root.as_path())
+        || fs::canonicalize(policy_git_root).ok().as_deref() != Some(policy_root.as_path())
+    {
+        return Err(VerifyError::Usage(
+            "target and policy paths must be git worktree roots".into(),
+        ));
+    }
+    if git_common_dir(&target_root)? == git_common_dir(&policy_root)? {
+        return Err(VerifyError::Usage(
+            "target and policy repositories must have distinct git common directories".into(),
+        ));
+    }
+
+    if !((policy_ref.starts_with("refs/remotes/origin/")
+        || policy_ref.starts_with("refs/remotes/upstream/"))
+        && !policy_ref.ends_with("/HEAD")
+        && !policy_ref.contains("..")
+        && !policy_ref.chars().any(char::is_whitespace))
+        && !(policy_ref.len() == 40 && policy_ref.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(VerifyError::Usage(
+            "--policy-ref must be a full trusted remote ref or 40-character commit SHA".into(),
+        ));
+    }
+    let policy_commit = git_text(
+        &policy_root,
+        &["rev-parse", "--verify", &format!("{policy_ref}^{{commit}}")],
+    )?;
+    if policy_commit.len() != 40 || !policy_commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(VerifyError::Conflict(
+            "policy ref did not resolve to a SHA-1 commit".into(),
+        ));
+    }
+    if !git_text(&policy_root, &["rev-parse", "HEAD"])?.eq(&policy_commit) {
+        return Err(VerifyError::Conflict(format!(
+            "spec-root HEAD != {policy_ref}; update the trusted policy checkout before verify"
+        )));
+    }
+    let policy_status = git_text(
+        &policy_root,
+        &[
+            "status",
+            "--porcelain",
+            "--",
+            ".espalier/specs.jsonl",
+            ".espalier/plans.jsonl",
+        ],
+    )?;
+    if !policy_status.is_empty() {
+        return Err(VerifyError::Conflict(
+            "trusted policy files have uncommitted changes".into(),
+        ));
+    }
+    if git_text(&policy_root, &["rev-parse", "--show-object-format"])? != "sha1"
+        || git_text(&target_root, &["rev-parse", "--show-object-format"])? != "sha1"
+    {
+        return Err(VerifyError::Usage(
+            "only SHA-1 git repositories are supported".into(),
+        ));
+    }
+    let trusted_refs = [
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+        "refs/remotes/upstream/main",
+        "refs/remotes/upstream/master",
+    ];
+    let reachable = trusted_refs.iter().any(|reference| {
+        verify_git(
+            &policy_root,
+            &["merge-base", "--is-ancestor", &policy_commit, reference],
+        )
+        .is_ok_and(|output| output.status.success())
+    });
+    if !reachable {
+        return Err(VerifyError::Conflict(format!(
+            "policy_ref {policy_ref} ({policy_commit}) is not reachable from a trusted remote mainline ref"
+        )));
+    }
+
+    if let Some(required) = require_commit {
+        if required.len() != 40 || !required.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(VerifyError::Usage(
+                "--require-commit must be a 40-character SHA-1 commit".into(),
+            ));
+        }
+        let target_commit = git_text(&target_root, &["rev-parse", "HEAD"])?;
+        if target_commit != required {
+            return Err(VerifyError::Conflict(format!(
+                "target HEAD {target_commit} does not match --require-commit {required}"
+            )));
+        }
+    }
+
+    let mut matching = Vec::new();
+    for path in [".espalier/specs.jsonl", ".espalier/plans.jsonl"] {
+        let output = verify_git(&policy_root, &["show", &format!("{policy_commit}:{path}")])?;
+        if !output.status.success() {
+            let listing = verify_git(&policy_root, &["ls-tree", &policy_commit, "--", path])?;
+            if !listing.status.success() {
+                return Err(VerifyError::CommandFailed(format!(
+                    "checking committed policy file {path} failed"
+                )));
+            }
+            if !listing.stdout.is_empty() {
+                return Err(VerifyError::CommandFailed(format!(
+                    "reading committed policy file {path} failed"
+                )));
+            }
+            continue;
+        }
+        let contents = String::from_utf8(output.stdout).map_err(|error| {
+            VerifyError::Usage(format!("policy file {path} is not UTF-8: {error}"))
+        })?;
+        for line in contents.lines().filter(|line| !line.trim().is_empty()) {
+            let record: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+                VerifyError::Usage(format!("malformed committed policy file {path}: {error}"))
+            })?;
+            if record["id"] == id {
+                matching.push(record);
+            }
+        }
+    }
+    if matching.is_empty() {
+        return Err(VerifyError::NotFound(format!(
+            "artifact '{id}' not found in policy commit {policy_commit}"
+        )));
+    }
+    if matching.len() > 1 {
+        return Err(VerifyError::Conflict(format!(
+            "ambiguous artifact id '{id}' in policy commit {policy_commit}"
+        )));
+    }
+    let (mode, commit_binding_required) = if let Some(ticket) = matching[0].get("ticket") {
+        if !ticket.is_object() {
+            return Err(VerifyError::Usage(
+                "malformed policy ticket metadata".into(),
+            ));
+        }
+        let schema = ticket.get("schema").and_then(serde_json::Value::as_u64);
+        if schema != Some(2) {
+            return Err(VerifyError::Usage(
+                "unsupported ticket schema; use schema 2".into(),
+            ));
+        }
+        (
+            VerifyMode::V2Gated,
+            ticket
+                .get("bind_commit")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+        )
+    } else {
+        (VerifyMode::V1Gated, true)
+    };
+    if commit_binding_required && require_commit.is_none() {
+        return Err(VerifyError::Conflict(
+            "gated verification requires --require-commit".into(),
+        ));
+    }
+    Ok(mode)
+}
+
 pub(crate) fn verify_with_options(
     store: &Store,
     id: &str,
     options: VerifyOptions,
 ) -> Result<serde_json::Value> {
     if options.timeout == Some(0) {
-        bail!("invalid timeout: must be greater than zero");
+        return Err(VerifyError::Usage("invalid timeout: must be greater than zero".into()).into());
     }
-    let target_ticket = [Kind::Spec, Kind::Plan].iter().any(|kind| {
-        records::<serde_json::Value>(&store.path(*kind, ""))
-            .is_ok_and(|records| records.iter().any(|record| record["ticket"].is_object()))
-    });
+    let mut target_ticket = false;
+    for kind in [Kind::Spec, Kind::Plan] {
+        let records: Vec<serde_json::Value> = records(&store.path(kind, "")).map_err(|error| {
+            VerifyError::CommandFailed(format!("reading target metadata: {error}"))
+        })?;
+        for record in records {
+            if record.get("ticket").is_some() {
+                if !record["ticket"].is_object() {
+                    return Err(
+                        VerifyError::Usage("malformed target ticket metadata".into()).into(),
+                    );
+                }
+                target_ticket = true;
+            }
+        }
+    }
     let gated_options = options.spec_root.is_some()
         || options.policy_ref.is_some()
         || options.require_commit.is_some()
         || options.allow_dirty
-        || options.timeout.is_some()
         || options.cargo_vendor_dir.is_some();
     if options.policy_ref.is_some() && options.spec_root.is_none() {
-        bail!("--policy-ref cannot be used without --spec-root");
+        return Err(
+            VerifyError::Usage("--policy-ref cannot be used without --spec-root".into()).into(),
+        );
     }
     if target_ticket && options.spec_root.is_none() {
-        bail!("ticket-bearing spec requires --spec-root");
+        return Err(VerifyError::Usage("ticket-bearing spec requires --spec-root".into()).into());
     }
-    if gated_options {
-        if options.spec_root.is_none() {
-            bail!("gated verification requires --spec-root");
-        }
-        if options.policy_ref.is_none() {
-            bail!("gated verification requires --policy-ref");
-        }
-        bail!("gated verification is unavailable; refusing to run the legacy verifier");
+    let mode = if gated_options {
+        let Some(spec_root) = options.spec_root.as_deref() else {
+            return Err(
+                VerifyError::Usage("gated verification requires --spec-root".into()).into(),
+            );
+        };
+        let Some(policy_ref) = options.policy_ref.as_deref() else {
+            return Err(
+                VerifyError::Usage("gated verification requires --policy-ref".into()).into(),
+            );
+        };
+        validate_trusted_policy(
+            store,
+            id,
+            spec_root,
+            policy_ref,
+            options.require_commit.as_deref(),
+        )?
+    } else {
+        VerifyMode::V1Ungated
+    };
+    match mode {
+        VerifyMode::V1Ungated => match options.timeout {
+            Some(timeout) => verify_with_timeout(store, id, Some(Duration::from_secs(timeout))),
+            None => verify(store, id),
+        },
+        VerifyMode::V1Gated | VerifyMode::V2Gated => Err(VerifyError::CommandFailed(format!(
+            "{mode:?} command execution is disabled in this pass"
+        ))
+        .into()),
     }
-    verify(store, id)
 }
 
 pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
+    verify_with_timeout(store, id, None)
+}
+
+fn verify_with_timeout(
+    store: &Store,
+    id: &str,
+    timeout: Option<Duration>,
+) -> Result<serde_json::Value> {
     let _lock = store.lock()?;
     let kind = resolve(store, id)?;
     let cmds = commands(store, kind, id)?;
     let mut new = Vec::new();
     for command in cmds {
         let (hash, commit) = snapshot(store, kind, id)?;
-        let result = Command::new("sh")
+        let mut child = Command::new("sh")
             .args(["-c", &command])
             .current_dir(&store.root)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
+            .spawn()
             .with_context(|| format!("running acceptance command: {command}"))?;
+        let result = if let Some(timeout) = timeout {
+            let start = Instant::now();
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            child.wait()?
+        };
         let (after, _) = snapshot(store, kind, id)?;
         new.push(Receipt {
             kind: kind_name(kind).into(),

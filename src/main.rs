@@ -1187,6 +1187,16 @@ async fn main() -> std::process::ExitCode {
     }
 }
 fn classify_error(error: &anyhow::Error) -> (ExitCode, ErrorCode) {
+    if let Some(verify_error) = error.downcast_ref::<features::VerifyError>() {
+        return match verify_error {
+            features::VerifyError::Usage(_) => (ExitCode::Usage, ErrorCode::Usage),
+            features::VerifyError::NotFound(_) => (ExitCode::NotFound, ErrorCode::NotFound),
+            features::VerifyError::Conflict(_) => (ExitCode::Conflict, ErrorCode::Conflict),
+            features::VerifyError::CommandFailed(_) => {
+                (ExitCode::General, ErrorCode::CommandFailed)
+            }
+        };
+    }
     let message = format!("{error:#}").to_ascii_lowercase();
     if message.contains("requires --spec-root")
         || message.contains("requires --policy-ref")

@@ -439,7 +439,11 @@ fn verify_gated_options_fail_closed_before_legacy_execution() {
     );
     let metadata = root.join(".espalier/specs.jsonl");
     let mut ticket: Value = serde_json::from_str(
-        fs::read_to_string(&metadata).unwrap().lines().next().unwrap(),
+        fs::read_to_string(&metadata)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
     )
     .unwrap();
     ticket["ticket"] = serde_json::json!({"schema": 2});
@@ -447,27 +451,487 @@ fn verify_gated_options_fail_closed_before_legacy_execution() {
 
     let rejected = output(&root, &["verify", "ticketed", "--format", "json"]);
     assert_eq!(rejected.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&rejected.stdout).contains("ticket-bearing spec requires --spec-root"));
+    assert!(
+        String::from_utf8_lossy(&rejected.stdout)
+            .contains("ticket-bearing spec requires --spec-root")
+    );
     assert!(!root.join("should-not-run").exists());
 
     let rejected = output(
         &root,
-        &["verify", "ticketed", "--policy-ref", "refs/remotes/origin/main", "--format", "json"],
+        &[
+            "verify",
+            "ticketed",
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--format",
+            "json",
+        ],
     );
     assert_eq!(rejected.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&rejected.stdout).contains("--policy-ref cannot be used without --spec-root"));
+    assert!(
+        String::from_utf8_lossy(&rejected.stdout)
+            .contains("--policy-ref cannot be used without --spec-root")
+    );
 
     let rejected = output(
         &root,
-        &["verify", "ticketed", "--require-commit", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--format", "json"],
+        &[
+            "verify",
+            "ticketed",
+            "--require-commit",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--format",
+            "json",
+        ],
     );
     assert_eq!(rejected.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&rejected.stdout).contains("ticket-bearing spec requires --spec-root"));
+    assert!(
+        String::from_utf8_lossy(&rejected.stdout)
+            .contains("ticket-bearing spec requires --spec-root")
+    );
 
-    let rejected = output(&root, &["verify", "ticketed", "--timeout", "0", "--format", "json"]);
+    let rejected = output(
+        &root,
+        &["verify", "ticketed", "--timeout", "0", "--format", "json"],
+    );
     assert_eq!(rejected.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&rejected.stdout).contains("invalid timeout"));
+
+    ticket["ticket"] = serde_json::json!("malformed");
+    fs::write(&metadata, format!("{ticket}\n")).unwrap();
+    let rejected = output(&root, &["verify", "ticketed", "--format", "json"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("malformed target ticket metadata"));
+    assert!(!root.join("should-not-run").exists());
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn timeout_alone_stays_v1_ungated_and_stops_command() {
+    let root = project("verify-timeout-v1");
+    run(&root, &["init", "--format", "json"]);
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Timeout",
+            "--acceptance",
+            "cmd: sleep 3",
+            "--format",
+            "json",
+        ],
+    );
+    let start = std::time::Instant::now();
+    let report = run(
+        &root,
+        &["verify", "s", "--timeout", "1", "--format", "json"],
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(report["status"], "fail");
+    assert!(report["receipts"][0]["schema"].is_null());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
+    fn commit(root: &PathBuf) -> String {
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    "policy",
+                ])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned()
+    }
+
+    let target = active_for_policy("v2-policy-target");
+    let _target_commit = commit(&target);
+    let policy = project("v2-policy-root");
+    run(&policy, &["init", "--format", "json"]);
+    run(
+        &policy,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Policy",
+            "--acceptance",
+            "cmd: true",
+            "--format",
+            "json",
+        ],
+    );
+    let metadata = policy.join(".espalier/specs.jsonl");
+    let mut ticket: Value = serde_json::from_str(
+        fs::read_to_string(&metadata)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    ticket["ticket"] = serde_json::json!({"schema": 2, "bind_commit": false, "allow": [["true"]]});
+    fs::write(&metadata, format!("{ticket}\n")).unwrap();
+    let policy_commit = commit(&policy);
+    assert!(
+        Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/main", &policy_commit])
+            .current_dir(&policy)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let result = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("V2Gated command execution is disabled")
+    );
+    assert!(!target.join("should-not-run").exists());
+    let _ = fs::remove_dir_all(target);
+    let _ = fs::remove_dir_all(policy);
+}
+
+#[test]
+fn trusted_policy_preflight_binds_commit_and_rejects_bad_roots_or_refs() {
+    fn commit(root: &PathBuf, message: &str) -> String {
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-qm",
+                    message,
+                ])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned()
+    }
+
+    let target = active_for_policy("policy-target");
+    let target_commit = commit(&target, "target policy test");
+    let policy = project("policy-root");
+    run(&policy, &["init", "--format", "json"]);
+    run(
+        &policy,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Policy",
+            "--acceptance",
+            "cmd: true",
+            "--format",
+            "json",
+        ],
+    );
+    let policy_commit = commit(&policy, "trusted policy");
+    assert!(
+        Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/main", &policy_commit])
+            .current_dir(&policy)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let verified = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--require-commit",
+            &target_commit,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(verified.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&verified.stdout).contains("command execution is disabled"),
+        "{}",
+        String::from_utf8_lossy(&verified.stdout)
+    );
+
+    let missing_commit = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(missing_commit.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&missing_commit.stdout).contains("requires --require-commit"));
+
+    let missing_policy_id = output(
+        &target,
+        &[
+            "verify",
+            "missing",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--require-commit",
+            &target_commit,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(missing_policy_id.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&missing_policy_id.stdout).contains("not found in policy commit")
+    );
+
+    let mismatch = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--require-commit",
+            &"0".repeat(40),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(mismatch.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&mismatch.stdout).contains("does not match --require-commit"));
+
+    let same_root = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            target.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--require-commit",
+            &target_commit,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(same_root.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&same_root.stdout).contains("separate, non-nested repositories")
+    );
+
+    let topic_file = policy.join("topic.txt");
+    fs::write(topic_file, "unmerged policy\n").unwrap();
+    let topic_commit = commit(&policy, "untrusted topic");
+    assert!(
+        Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/topic", &topic_commit])
+            .current_dir(&policy)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let unmerged = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/topic",
+            "--require-commit",
+            &target_commit,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(unmerged.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&unmerged.stdout)
+            .contains("not reachable from a trusted remote mainline ref")
+    );
+
+    let stale_checkout = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--require-commit",
+            &target_commit,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(stale_checkout.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&stale_checkout.stdout).contains("spec-root HEAD !="));
+
+    let linked = project("policy-linked-target");
+    assert!(
+        Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                linked.to_str().unwrap(),
+                &policy_commit
+            ])
+            .current_dir(&policy)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let shared_git_dir = output(
+        &linked,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(shared_git_dir.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&shared_git_dir.stdout).contains("distinct git common directories")
+    );
+    assert!(
+        Command::new("git")
+            .args(["worktree", "remove", "--force", linked.to_str().unwrap()])
+            .current_dir(&policy)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let _ = fs::remove_dir_all(linked);
+    let _ = fs::remove_dir_all(target);
+    let _ = fs::remove_dir_all(policy);
+}
+
+fn active_for_policy(label: &str) -> PathBuf {
+    let root = project(label);
+    run(&root, &["init", "--format", "json"]);
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Target",
+            "--acceptance",
+            "cmd: true",
+            "--format",
+            "json",
+        ],
+    );
+    run(&root, &["spec", "start", "s", "--format", "json"]);
+    root
 }
 
 #[test]
