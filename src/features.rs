@@ -1,4 +1,5 @@
 use super::*;
+use rhizome::verify::{Receipt, VerifyReport};
 use std::{collections::BTreeSet, process::Command};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
@@ -16,18 +17,6 @@ struct Attachment {
     id: String,
     target: String,
     role: Role,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Receipt {
-    kind: String,
-    id: String,
-    command: String,
-    exit_code: Option<i32>,
-    timestamp: String,
-    commit: Option<String>,
-    content_hash: String,
-    status: String,
 }
 
 fn records<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>> {
@@ -280,6 +269,13 @@ pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
                 "fail"
             }
             .into(),
+            schema: 1,
+            cwd: None,
+            stdout_sha256: None,
+            stderr_sha256: None,
+            allowed_by: None,
+            working_tree_clean: None,
+            policy_commit: None,
         });
     }
     let (after, _) = snapshot(store, kind, id)?;
@@ -290,21 +286,29 @@ pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
     }
     ensure_tracked(store, "receipts.jsonl")?;
     let path = store.dir().join("receipts.jsonl");
-    let mut all: Vec<Receipt> = records(&path)?;
-    all.retain(|r| r.kind != kind_name(kind) || r.id != id);
+    let existing: Vec<Receipt> = records(&path)?;
+    let mut all: Vec<Receipt> = existing
+        .into_iter()
+        .filter(|r| r.kind != kind_name(kind) || r.id != id)
+        .collect();
     all.extend(new.iter().cloned());
     save(&path, &all)?;
-    let results: Vec<_> = new
-        .iter()
-        .map(|r| {
-            let mut v = serde_json::to_value(r).unwrap();
-            v["status"] = status(Some(r), &after).into();
-            v
-        })
-        .collect();
-    Ok(
-        serde_json::json!({"id":id,"kind":kind_name(kind),"status":if results.is_empty() { "not_run" } else if new.iter().any(|r| status(Some(r), &after) == "stale") { "stale" } else if new.iter().any(|r| r.status == "fail") { "fail" } else { "pass" },"receipts":results}),
-    )
+    let report = VerifyReport {
+        id: id.into(),
+        kind: kind_name(kind).into(),
+        status: if new.is_empty() {
+            "not_run"
+        } else if new.iter().any(|r| status(Some(r), &after) == "stale") {
+            "stale"
+        } else if new.iter().any(|r| r.status == "fail") {
+            "fail"
+        } else {
+            "pass"
+        }
+        .into(),
+        receipts: new,
+    };
+    Ok(serde_json::to_value(report)?)
 }
 pub(crate) fn guard(store: &Store, kind: Kind, id: &str) -> Result<()> {
     let cmds = commands(store, kind, id)?;

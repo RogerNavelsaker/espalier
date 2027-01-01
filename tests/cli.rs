@@ -419,6 +419,58 @@ fn legacy_markdown_and_blank_lines_remain_readable() {
 }
 
 #[test]
+fn verification_uses_shared_report_and_preserves_schema_two_receipts() {
+    let root = project("receipt-compat");
+    run(&root, &["init", "--format", "json"]);
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    fs::copy(
+        fixtures.join("specs.jsonl"),
+        root.join(".espalier/specs.jsonl"),
+    )
+    .unwrap();
+    fs::copy(
+        fixtures.join("auth-refresh.md"),
+        root.join(".espalier/docs/specs/auth-refresh.md"),
+    )
+    .unwrap();
+    let metadata = root.join(".espalier/specs.jsonl");
+    let spec_text = fs::read_to_string(&metadata).unwrap();
+    let mut spec: Value = serde_json::from_str(spec_text.lines().next().unwrap()).unwrap();
+    spec["acceptance"] = serde_json::json!(["cmd: true"]);
+    fs::write(&metadata, format!("{}\n", spec)).unwrap();
+
+    let receipt_path = root.join(".espalier/receipts.jsonl");
+    let v2_receipt = serde_json::json!({
+        "kind": "spec", "id": "minimal-draft", "command": "cmd: legacy", "exit_code": 0,
+        "timestamp": "2026-01-02T03:04:05Z", "commit": null, "content_hash": "old", "status": "pass",
+        "schema": 2, "cwd": "tests", "stdout_sha256": "abc", "stderr_sha256": null,
+        "allowed_by": ["test"], "working_tree_clean": true, "policy_commit": "policy"
+    });
+    let unrelated = serde_json::json!({
+        "kind": "plan", "id": "elsewhere", "command": "cmd: keep", "exit_code": 0,
+        "timestamp": "2026-01-02T03:04:05Z", "commit": null, "content_hash": "unrelated", "status": "pass"
+    });
+    fs::write(&receipt_path, format!("{}\n{}\n", v2_receipt, unrelated)).unwrap();
+
+    let report = run(&root, &["verify", "auth-refresh", "--format", "json"]);
+    assert_eq!(report["id"], "auth-refresh");
+    assert_eq!(report["status"], "pass");
+    assert!(report["receipts"][0].get("schema").is_none());
+    let lines = fs::read_to_string(&receipt_path).unwrap();
+    let stored: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let preserved = stored.iter().find(|r| r["schema"] == 2).unwrap();
+    assert_eq!(preserved["cwd"], "tests");
+    assert_eq!(preserved["stdout_sha256"], "abc");
+    assert_eq!(preserved["allowed_by"], serde_json::json!(["test"]));
+    assert_eq!(preserved["policy_commit"], "policy");
+    assert!(stored.iter().any(|r| r["id"] == "elsewhere"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn verification_receipts_guard_completion_and_detect_content_changes() {
     let root = project("receipts");
     run(&root, &["init", "--format", "json"]);
