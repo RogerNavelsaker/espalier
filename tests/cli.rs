@@ -420,6 +420,57 @@ fn legacy_markdown_and_blank_lines_remain_readable() {
 }
 
 #[test]
+fn verify_gated_options_fail_closed_before_legacy_execution() {
+    let root = project("verify-gated-preflight");
+    run(&root, &["init", "--format", "json"]);
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "ticketed",
+            "--title",
+            "Ticketed",
+            "--acceptance",
+            "cmd: touch should-not-run",
+            "--format",
+            "json",
+        ],
+    );
+    let metadata = root.join(".espalier/specs.jsonl");
+    let mut ticket: Value = serde_json::from_str(
+        fs::read_to_string(&metadata).unwrap().lines().next().unwrap(),
+    )
+    .unwrap();
+    ticket["ticket"] = serde_json::json!({"schema": 2});
+    fs::write(&metadata, format!("{ticket}\n")).unwrap();
+
+    let rejected = output(&root, &["verify", "ticketed", "--format", "json"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("ticket-bearing spec requires --spec-root"));
+    assert!(!root.join("should-not-run").exists());
+
+    let rejected = output(
+        &root,
+        &["verify", "ticketed", "--policy-ref", "refs/remotes/origin/main", "--format", "json"],
+    );
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("--policy-ref cannot be used without --spec-root"));
+
+    let rejected = output(
+        &root,
+        &["verify", "ticketed", "--require-commit", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--format", "json"],
+    );
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("ticket-bearing spec requires --spec-root"));
+
+    let rejected = output(&root, &["verify", "ticketed", "--timeout", "0", "--format", "json"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("invalid timeout"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn verification_uses_shared_report_and_preserves_schema_two_receipts() {
     let root = project("receipt-compat");
     run(&root, &["init", "--format", "json"]);
