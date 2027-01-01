@@ -49,6 +49,18 @@ enum Command {
     },
     Verify {
         id: String,
+        #[arg(long)]
+        spec_root: Option<PathBuf>,
+        #[arg(long)]
+        policy_ref: Option<String>,
+        #[arg(long)]
+        require_commit: Option<String>,
+        #[arg(long)]
+        allow_dirty: bool,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long)]
+        cargo_vendor_dir: Option<PathBuf>,
     },
     Attach {
         id: String,
@@ -1004,7 +1016,26 @@ async fn main() -> std::process::ExitCode {
                 Ok(serde_json::Value::Null)
             }
             Command::Validate { check_seeds } => { let mut problems = store.validate()?; if check_seeds { problems.extend(features::check_seeds(&store)?); } Ok(serde_json::json!({"valid":problems.is_empty(),"problems":problems})) }
-            Command::Verify { id } => features::verify(&store, &id),
+            Command::Verify {
+                id,
+                spec_root,
+                policy_ref,
+                require_commit,
+                allow_dirty,
+                timeout,
+                cargo_vendor_dir,
+            } => features::verify_with_options(
+                &store,
+                &id,
+                features::VerifyOptions {
+                    spec_root,
+                    policy_ref,
+                    require_commit,
+                    allow_dirty,
+                    timeout,
+                    cargo_vendor_dir,
+                },
+            ),
             Command::Attach { id, target, role } => features::attach(&store, &id, &target, role),
             Command::Dispatch { id, embed_context } => features::dispatch(&store, &id, embed_context),
             Command::Event { command: EventCommand::List } => { let events = store.events()?; Ok(serde_json::json!({"events": events, "count":events.len()})) }
@@ -1157,7 +1188,14 @@ async fn main() -> std::process::ExitCode {
 }
 fn classify_error(error: &anyhow::Error) -> (ExitCode, ErrorCode) {
     let message = format!("{error:#}").to_ascii_lowercase();
-    if message.contains("not found") {
+    if message.contains("requires --spec-root")
+        || message.contains("requires --policy-ref")
+        || message.contains("cannot be used without --spec-root")
+        || message.contains("ticket-bearing spec requires --spec-root")
+        || message.contains("invalid timeout")
+    {
+        (ExitCode::Usage, ErrorCode::Usage)
+    } else if message.contains("not found") {
         (ExitCode::NotFound, ErrorCode::NotFound)
     } else if message.contains("already exists")
         || message.contains("invalid transition")

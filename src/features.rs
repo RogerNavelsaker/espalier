@@ -238,6 +238,51 @@ fn status(receipt: Option<&Receipt>, hash: &str) -> &'static str {
         Some(_) => "fail",
     }
 }
+pub(crate) struct VerifyOptions {
+    pub spec_root: Option<PathBuf>,
+    pub policy_ref: Option<String>,
+    pub require_commit: Option<String>,
+    pub allow_dirty: bool,
+    pub timeout: Option<u64>,
+    pub cargo_vendor_dir: Option<PathBuf>,
+}
+
+pub(crate) fn verify_with_options(
+    store: &Store,
+    id: &str,
+    options: VerifyOptions,
+) -> Result<serde_json::Value> {
+    if options.timeout == Some(0) {
+        bail!("invalid timeout: must be greater than zero");
+    }
+    let target_ticket = [Kind::Spec, Kind::Plan].iter().any(|kind| {
+        records::<serde_json::Value>(&store.path(*kind, ""))
+            .is_ok_and(|records| records.iter().any(|record| record["ticket"].is_object()))
+    });
+    let gated_options = options.spec_root.is_some()
+        || options.policy_ref.is_some()
+        || options.require_commit.is_some()
+        || options.allow_dirty
+        || options.timeout.is_some()
+        || options.cargo_vendor_dir.is_some();
+    if options.policy_ref.is_some() && options.spec_root.is_none() {
+        bail!("--policy-ref cannot be used without --spec-root");
+    }
+    if target_ticket && options.spec_root.is_none() {
+        bail!("ticket-bearing spec requires --spec-root");
+    }
+    if gated_options {
+        if options.spec_root.is_none() {
+            bail!("gated verification requires --spec-root");
+        }
+        if options.policy_ref.is_none() {
+            bail!("gated verification requires --policy-ref");
+        }
+        bail!("gated verification is unavailable; refusing to run the legacy verifier");
+    }
+    verify(store, id)
+}
+
 pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
     let _lock = store.lock()?;
     let kind = resolve(store, id)?;
