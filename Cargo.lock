@@ -862,6 +862,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "libc",
  "rhizome",
  "serde",
  "serde_json",
