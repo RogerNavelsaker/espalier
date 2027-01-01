@@ -626,7 +626,7 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
             "--title",
             "Policy",
             "--acceptance",
-            "cmd: true",
+            "cmd: cargo test --locked",
             "--format",
             "json",
         ],
@@ -640,7 +640,11 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
             .unwrap(),
     )
     .unwrap();
-    ticket["ticket"] = serde_json::json!({"schema": 2, "bind_commit": false, "allow": [["true"]]});
+    ticket["ticket"] = serde_json::json!({"schema": 2, "bind_commit": false, "cwd": ".", "allow": [["cargo", "test", "--locked"]]});
+    ticket["acceptance"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("cmd: cargo test --locked"));
     fs::write(&metadata, format!("{ticket}\n")).unwrap();
     let policy_commit = commit(&policy);
     assert!(
@@ -653,6 +657,7 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
     );
 
     fs::write(target.join(".espalier/specs.jsonl"), "not valid json\n").unwrap();
+    let _target_commit_with_malformed_metadata = commit(&target);
 
     let result = output(
         &target,
@@ -667,11 +672,49 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
             "json",
         ],
     );
-    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&result.stdout).contains("V2Gated command execution is disabled")
+        String::from_utf8_lossy(&result.stdout)
+            .contains("v2-gated cargo execution requires --cargo-vendor-dir")
     );
     assert!(!target.join("should-not-run").exists());
+
+    let vendor = project("policy-vendor-dir");
+    let with_vendor = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--cargo-vendor-dir",
+            vendor.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(with_vendor.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&with_vendor.stdout).contains("V2Gated command execution is disabled"));
+
+    let overlapping_vendor = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--cargo-vendor-dir",
+            target.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(overlapping_vendor.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&overlapping_vendor.stdout).contains("must be disjoint"));
 
     let short_ref = output(
         &target,
@@ -687,7 +730,7 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
         ],
     );
     assert_eq!(short_ref.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&short_ref.stdout).contains("full trusted remote ref"));
+    assert!(String::from_utf8_lossy(&short_ref.stdout).contains("full refs/remotes/ ref"));
 
     let untracked = policy.join("untracked-policy-fixture");
     fs::write(&untracked, "inert fixture\n").unwrap();
@@ -735,6 +778,7 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
     fs::write(&git_config, original_config).unwrap();
     let _ = fs::remove_dir_all(target);
     let _ = fs::remove_dir_all(policy);
+    let _ = fs::remove_dir_all(vendor);
 }
 
 #[test]
@@ -889,6 +933,27 @@ fn trusted_policy_preflight_binds_commit_and_rejects_bad_roots_or_refs() {
     assert_eq!(mismatch.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&mismatch.stdout).contains("does not match --require-commit"));
 
+    let uppercase = policy_commit.to_ascii_uppercase();
+    if uppercase != policy_commit {
+        let invalid_case = output(
+            &target,
+            &[
+                "verify",
+                "s",
+                "--spec-root",
+                policy.to_str().unwrap(),
+                "--policy-ref",
+                &uppercase,
+                "--require-commit",
+                &target_commit,
+                "--format",
+                "json",
+            ],
+        );
+        assert_eq!(invalid_case.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&invalid_case.stdout).contains("lowercase hexadecimal"));
+    }
+
     let same_root = output(
         &target,
         &[
@@ -928,7 +993,7 @@ fn trusted_policy_preflight_binds_commit_and_rejects_bad_roots_or_refs() {
             "--spec-root",
             policy.to_str().unwrap(),
             "--policy-ref",
-            &topic_commit,
+            "refs/remotes/origin/topic",
             "--require-commit",
             &target_commit,
             "--format",
