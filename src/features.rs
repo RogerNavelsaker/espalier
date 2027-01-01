@@ -608,29 +608,18 @@ fn preflight_git_hygiene(root: &Path) -> std::result::Result<(), VerifyError> {
                 "unsafe git metadata file {name}"
             )));
         }
-        let contents = fs::read_to_string(&path)
-            .map_err(|error| VerifyError::Conflict(format!("cannot inspect {name}: {error}")))?;
         if name == "config" {
-            let lower = contents.to_ascii_lowercase();
-            let forbidden = [
-                "include",
-                "filter.",
-                "external",
-                "textconv",
-                "driver",
-                "alternaterefscommand",
-                "sshcommand",
-                "gitproxy",
-                "insteadof",
-                "worktreeconfig",
-            ];
-            if forbidden
+            let config_keys = inspect_git_config_keys(root, &path)?;
+            if let Some(key) = config_keys
                 .iter()
-                .any(|key| lower.contains(&key.to_ascii_lowercase()))
+                .find(|key| prohibited_git_config_key(key))
             {
-                return Err(VerifyError::Conflict("unsafe git config; remove includes, filters, external commands, or repository overrides".into()));
+                return Err(VerifyError::Conflict(format!(
+                    "unsafe git config key {key}; remove includes, filters, external commands, or repository overrides"
+                )));
             }
-        } else if contents
+        } else if fs::read_to_string(&path)
+            .map_err(|error| VerifyError::Conflict(format!("cannot inspect {name}: {error}")))?
             .lines()
             .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
         {
@@ -640,6 +629,76 @@ fn preflight_git_hygiene(root: &Path) -> std::result::Result<(), VerifyError> {
         }
     }
     Ok(())
+}
+
+fn inspect_git_config_keys(
+    root: &Path,
+    config_path: &Path,
+) -> std::result::Result<Vec<String>, VerifyError> {
+    let mut command = Command::new("git");
+    command
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "config",
+            "--no-includes",
+            "--null",
+            "--name-only",
+            "--list",
+            "--file",
+        ])
+        .arg(config_path);
+    let output = command.output().map_err(|error| {
+        VerifyError::CommandFailed(format!(
+            "inspecting git config in {} failed: {error}",
+            root.display()
+        ))
+    })?;
+    if !output.status.success() {
+        return Err(VerifyError::Conflict(format!(
+            "invalid or unreadable git config in {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|key| !key.is_empty())
+        .map(|key| {
+            std::str::from_utf8(key)
+                .map(str::to_ascii_lowercase)
+                .map_err(|error| {
+                    VerifyError::Conflict(format!("git config key is not UTF-8: {error}"))
+                })
+        })
+        .collect()
+}
+
+fn prohibited_git_config_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("include.")
+        || key.starts_with("includeif.")
+        || key.starts_with("filter.")
+        || [".textconv", ".external", ".command"]
+            .iter()
+            .any(|suffix| key.starts_with("diff.") && key.ends_with(suffix))
+        || (key.starts_with("merge.") && key.ends_with(".driver"))
+        || matches!(
+            key.as_str(),
+            "core.alternaterefscommand"
+                | "core.sshcommand"
+                | "core.gitproxy"
+                | "extensions.worktreeconfig"
+        )
+        || (key.starts_with("url.") && key.ends_with(".insteadof"))
 }
 
 fn validate_cargo_argv(argv: &[String], context: &str) -> std::result::Result<(), VerifyError> {
@@ -2746,6 +2805,76 @@ pub(crate) fn attach(
 #[cfg(test)]
 mod verify_policy_tests {
     use super::*;
+
+    #[test]
+    fn git_config_hygiene_matches_keys_not_values_or_substrings() {
+        for key in [
+            "include.path",
+            "includeif.gitdir:/tmp/worktree.path",
+            "filter.clean.process",
+            "diff.local.textconv",
+            "diff.local.external",
+            "diff.local.command",
+            "merge.local.driver",
+            "core.alternaterefscommand",
+            "core.sshcommand",
+            "core.gitproxy",
+            "extensions.worktreeconfig",
+            "url.https://example.invalid/.insteadof",
+        ] {
+            assert!(prohibited_git_config_key(key), "missed {key}");
+        }
+        for key in [
+            "user.name",
+            "remote.origin.url",
+            "branch.main.merge",
+            "diff.local.tool",
+            "merge.local.name",
+            "core.filemode",
+        ] {
+            assert!(!prohibited_git_config_key(key), "rejected {key}");
+        }
+    }
+
+    #[test]
+    fn git_config_hygiene_parses_local_file_without_includes() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(repo.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let config_path = repo.path().join(".git/config");
+        let original = fs::read_to_string(&config_path).unwrap();
+
+        fs::write(
+            &config_path,
+            format!(
+                "{original}\n[user]\nname = include filter. external textconv driver sshCommand insteadOf\n[remote \"description\"]\nurl = https://example.invalid/filter./driver/sshCommand/insteadOf\n"
+            ),
+        )
+        .unwrap();
+        assert!(preflight_git_hygiene(repo.path()).is_ok());
+
+        fs::write(
+            &config_path,
+            format!("{original}\n[include]\npath = /path/that/must/not/be/read\n"),
+        )
+        .unwrap();
+        assert!(matches!(
+            preflight_git_hygiene(repo.path()),
+            Err(VerifyError::Conflict(message)) if message.contains("unsafe git config key include.path")
+        ));
+
+        fs::write(&config_path, format!("{original}\n[]\n")).unwrap();
+        assert!(matches!(
+            preflight_git_hygiene(repo.path()),
+            Err(VerifyError::Conflict(message)) if message.contains("invalid or unreadable git config")
+        ));
+    }
 
     #[test]
     fn schema_two_parser_is_shell_free_and_preserves_quoted_arguments() {
