@@ -662,7 +662,7 @@ fn inspect_git_config_keys(
         ))
     })?;
     if !output.status.success() {
-        return Err(VerifyError::Conflict(format!(
+        return Err(VerifyError::CommandFailed(format!(
             "invalid or unreadable git config in {}: {}",
             root.display(),
             String::from_utf8_lossy(&output.stderr).trim()
@@ -676,7 +676,7 @@ fn inspect_git_config_keys(
             std::str::from_utf8(key)
                 .map(str::to_ascii_lowercase)
                 .map_err(|error| {
-                    VerifyError::Conflict(format!("git config key is not UTF-8: {error}"))
+                    VerifyError::CommandFailed(format!("git config key is not UTF-8: {error}"))
                 })
         })
         .collect()
@@ -2872,7 +2872,7 @@ mod verify_policy_tests {
         fs::write(&config_path, format!("{original}\n[]\n")).unwrap();
         assert!(matches!(
             preflight_git_hygiene(repo.path()),
-            Err(VerifyError::Conflict(message)) if message.contains("invalid or unreadable git config")
+            Err(VerifyError::CommandFailed(message)) if message.contains("invalid or unreadable git config")
         ));
     }
 
