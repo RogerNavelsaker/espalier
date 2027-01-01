@@ -781,6 +781,101 @@ fn verification_marks_commands_that_modify_content_stale() {
 }
 
 #[test]
+fn schema_two_guards_completion_and_force_preserves_v1_behavior() {
+    fn active_spec(label: &str, acceptance: Option<&str>) -> PathBuf {
+        let root = project(label);
+        run(&root, &["init", "--format", "json"]);
+        let mut args = vec!["spec", "create", "s", "--title", "Schema guard"];
+        if let Some(command) = acceptance {
+            args.extend(["--acceptance", command]);
+        }
+        args.extend(["--format", "json"]);
+        run(&root, &args);
+        run(&root, &["spec", "start", "s", "--format", "json"]);
+        root
+    }
+
+    fn v2_receipt(command: &str) -> Value {
+        serde_json::json!({
+            "kind": "spec", "id": "s", "command": command, "exit_code": 0,
+            "timestamp": "2026-01-02T03:04:05Z", "commit": null,
+            "content_hash": "legacy-hash", "status": "pass", "schema": 2,
+            "cwd": ".", "working_tree_clean": true
+        })
+    }
+
+    fn write_receipts(root: &PathBuf, receipts: &[Value]) {
+        let data = receipts
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(root.join(".espalier/receipts.jsonl"), format!("{data}\n")).unwrap();
+    }
+
+    let mixed = active_spec("schema-two-mixed", Some("cmd: true"));
+    run(&mixed, &["verify", "s", "--format", "json"]);
+    let receipt_path = mixed.join(".espalier/receipts.jsonl");
+    let mut receipts: Vec<Value> = fs::read_to_string(&receipt_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(receipts.iter().any(|r| r["schema"].is_null()));
+    receipts.push(v2_receipt("cmd: true"));
+    write_receipts(&mixed, &receipts);
+    let rejected = output(
+        &mixed,
+        &["spec", "complete", "s", "--summary", "done", "--format", "json"],
+    );
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("gated tasks require"));
+
+    let v2_only = active_spec("schema-two-only", Some("cmd: true"));
+    write_receipts(&v2_only, &[v2_receipt("cmd: true")]);
+    let rejected = output(
+        &v2_only,
+        &["spec", "complete", "s", "--summary", "done", "--format", "json"],
+    );
+    assert!(!rejected.status.success());
+
+    let v2_ticket = active_spec("schema-two-ticket", None);
+    let metadata = v2_ticket.join(".espalier/specs.jsonl");
+    let mut ticket: Value = serde_json::from_str(
+        fs::read_to_string(&metadata).unwrap().lines().next().unwrap(),
+    )
+    .unwrap();
+    ticket["schema"] = serde_json::json!(2);
+    fs::write(&metadata, format!("{ticket}\n")).unwrap();
+    let rejected = output(
+        &v2_ticket,
+        &["spec", "complete", "s", "--summary", "done", "--format", "json"],
+    );
+    assert!(!rejected.status.success());
+
+    let forced = active_spec("schema-two-force", None);
+    write_receipts(&forced, &[v2_receipt("cmd: historical")]);
+    run(
+        &forced,
+        &["spec", "complete", "s", "--summary", "done", "--force", "--format", "json"],
+    );
+
+    let legacy = active_spec("schema-one-pass", Some("cmd: true"));
+    run(&legacy, &["verify", "s", "--format", "json"]);
+    assert_eq!(
+        run(
+            &legacy,
+            &["spec", "complete", "s", "--summary", "done", "--format", "json"]
+        )["spec"]["status"],
+        "done"
+    );
+
+    for root in [&mixed, &v2_only, &v2_ticket, &forced, &legacy] {
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
 fn receipts_bind_git_commit_and_migrate_existing_ignore_file() {
     let root = project("git-receipt");
     assert!(
