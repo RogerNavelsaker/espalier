@@ -312,7 +312,7 @@ pub(crate) fn guard(store: &Store, kind: Kind, id: &str) -> Result<()> {
     let artifact_records: Vec<serde_json::Value> = records(&store.path(kind, ""))?;
     if artifact_records
         .iter()
-        .any(|record| record["id"] == id && record["schema"].as_u64().unwrap_or(1) >= 2)
+        .any(|record| record["id"] == id && record["ticket"]["schema"].as_u64().unwrap_or(1) >= 2)
     {
         bail!("gated tasks require orca-ops accept / pr-ship --espalier-id, or explicit coordinator --force");
     }

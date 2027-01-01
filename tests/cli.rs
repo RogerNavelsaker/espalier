@@ -831,13 +831,18 @@ fn schema_two_guards_completion_and_force_preserves_v1_behavior() {
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stdout).contains("gated tasks require"));
 
-    let v2_only = active_spec("schema-two-only", Some("cmd: true"));
-    write_receipts(&v2_only, &[v2_receipt("cmd: true")]);
+    let v2_only = active_spec("schema-two-only", None);
+    write_receipts(&v2_only, &[v2_receipt("cmd: historical")]);
     let rejected = output(
         &v2_only,
         &["spec", "complete", "s", "--summary", "done", "--format", "json"],
     );
-    assert!(!rejected.status.success());
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("gated tasks require"));
+    run(
+        &v2_only,
+        &["spec", "complete", "s", "--summary", "done", "--force", "--format", "json"],
+    );
 
     let v2_ticket = active_spec("schema-two-ticket", None);
     let metadata = v2_ticket.join(".espalier/specs.jsonl");
@@ -845,13 +850,34 @@ fn schema_two_guards_completion_and_force_preserves_v1_behavior() {
         fs::read_to_string(&metadata).unwrap().lines().next().unwrap(),
     )
     .unwrap();
-    ticket["schema"] = serde_json::json!(2);
+    ticket["ticket"] = serde_json::json!({"schema": 2});
     fs::write(&metadata, format!("{ticket}\n")).unwrap();
     let rejected = output(
         &v2_ticket,
         &["spec", "complete", "s", "--summary", "done", "--format", "json"],
     );
-    assert!(!rejected.status.success());
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("gated tasks require"));
+    run(
+        &v2_ticket,
+        &["spec", "complete", "s", "--summary", "done", "--force", "--format", "json"],
+    );
+
+    let top_level_schema = active_spec("top-level-schema", None);
+    let metadata = top_level_schema.join(".espalier/specs.jsonl");
+    let mut ticket: Value = serde_json::from_str(
+        fs::read_to_string(&metadata).unwrap().lines().next().unwrap(),
+    )
+    .unwrap();
+    ticket["schema"] = serde_json::json!(2);
+    fs::write(&metadata, format!("{ticket}\n")).unwrap();
+    assert_eq!(
+        run(
+            &top_level_schema,
+            &["spec", "complete", "s", "--summary", "done", "--format", "json"]
+        )["spec"]["status"],
+        "done"
+    );
 
     let forced = active_spec("schema-two-force", None);
     write_receipts(&forced, &[v2_receipt("cmd: historical")]);
@@ -870,7 +896,14 @@ fn schema_two_guards_completion_and_force_preserves_v1_behavior() {
         "done"
     );
 
-    for root in [&mixed, &v2_only, &v2_ticket, &forced, &legacy] {
+    for root in [
+        &mixed,
+        &v2_only,
+        &v2_ticket,
+        &top_level_schema,
+        &forced,
+        &legacy,
+    ] {
         let _ = fs::remove_dir_all(root);
     }
 }
