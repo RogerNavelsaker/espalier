@@ -309,17 +309,34 @@ pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
     Ok(serde_json::to_value(report)?)
 }
 pub(crate) fn guard(store: &Store, kind: Kind, id: &str) -> Result<()> {
+    let artifact_records: Vec<serde_json::Value> = records(&store.path(kind, ""))?;
+    if artifact_records
+        .iter()
+        .any(|record| record["id"] == id && record["schema"].as_u64().unwrap_or(1) >= 2)
+    {
+        bail!("gated tasks require orca-ops accept / pr-ship --espalier-id, or explicit coordinator --force");
+    }
+
+    let receipts: Vec<Receipt> = records(&store.dir().join("receipts.jsonl"))?;
+    if receipts
+        .iter()
+        .any(|r| r.kind == kind_name(kind) && r.id == id && r.schema >= 2)
+    {
+        bail!("gated tasks require orca-ops accept / pr-ship --espalier-id, or explicit coordinator --force");
+    }
+
     let cmds = commands(store, kind, id)?;
     if cmds.is_empty() {
         return Ok(());
     }
     let (hash, _) = snapshot(store, kind, id)?;
-    let receipts: Vec<Receipt> = records(&store.dir().join("receipts.jsonl"))?;
     for command in cmds {
-        let receipt = receipts
-            .iter()
-            .rev()
-            .find(|r| r.kind == kind_name(kind) && r.id == id && r.command == command);
+        let receipt = receipts.iter().rev().find(|r| {
+            r.schema < 2
+                && r.kind == kind_name(kind)
+                && r.id == id
+                && r.command == command
+        });
         let state = status(receipt, &hash);
         if state != "pass" {
             bail!("acceptance command '{command}' is {state}; run verify or use --force");
