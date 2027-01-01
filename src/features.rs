@@ -293,15 +293,37 @@ fn verify_git(
         )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env(
+            "GIT_ATTR_SOURCE",
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
+            "core.fileMode=true",
+            "-c",
+            "core.sparseCheckout=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.ignoreCase=false",
             "-C",
         ])
         .arg(root)
+        .arg("-c")
+        .arg(format!("core.worktree={}", root.display()))
         .args(args);
     command.output().map_err(|error| {
         VerifyError::CommandFailed(format!("running git in {}: {error}", root.display()))
@@ -336,6 +358,128 @@ fn git_common_dir(root: &Path) -> std::result::Result<PathBuf, VerifyError> {
     })
 }
 
+fn preflight_git_hygiene(root: &Path) -> std::result::Result<(), VerifyError> {
+    let dot_git = root.join(".git");
+    let dot_git_metadata = fs::symlink_metadata(&dot_git).map_err(|error| {
+        VerifyError::Conflict(format!(
+            "cannot safely inspect repository metadata: {error}"
+        ))
+    })?;
+    if dot_git_metadata.file_type().is_symlink() {
+        return Err(VerifyError::Conflict(
+            "unsafe symlinked .git metadata".into(),
+        ));
+    }
+    let git_dir = if dot_git_metadata.is_dir() {
+        dot_git
+    } else {
+        let pointer = fs::read_to_string(&dot_git).map_err(|error| {
+            VerifyError::Conflict(format!(
+                "cannot safely inspect repository metadata: {error}"
+            ))
+        })?;
+        let value = pointer
+            .strip_prefix("gitdir: ")
+            .ok_or_else(|| {
+                VerifyError::Conflict(
+                    "unsupported .git indirection; repository hygiene unknown".into(),
+                )
+            })?
+            .trim();
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        }
+    };
+    let git_dir = fs::canonicalize(&git_dir).map_err(|error| {
+        VerifyError::Conflict(format!("cannot safely inspect git directory: {error}"))
+    })?;
+    let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
+        Ok(value) => {
+            let path = PathBuf::from(value.trim());
+            if path.is_absolute() {
+                path
+            } else {
+                git_dir.join(path)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+        Err(error) => {
+            return Err(VerifyError::Conflict(format!(
+                "cannot safely inspect git common directory: {error}"
+            )));
+        }
+    };
+    let common_dir = fs::canonicalize(common_dir).map_err(|error| {
+        VerifyError::Conflict(format!(
+            "cannot safely inspect git common directory: {error}"
+        ))
+    })?;
+    let info_dir = common_dir.join("info");
+    match fs::symlink_metadata(&info_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(VerifyError::Conflict("unsafe git info directory".into()));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(VerifyError::Conflict(format!(
+                "cannot inspect git info directory: {error}"
+            )));
+        }
+        _ => {}
+    }
+    for name in ["config", "info/attributes", "info/exclude"] {
+        let path = common_dir.join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(VerifyError::Conflict(format!(
+                    "cannot inspect {name}: {error}"
+                )));
+            }
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(VerifyError::Conflict(format!(
+                "unsafe git metadata file {name}"
+            )));
+        }
+        let contents = fs::read_to_string(&path)
+            .map_err(|error| VerifyError::Conflict(format!("cannot inspect {name}: {error}")))?;
+        if name == "config" {
+            let lower = contents.to_ascii_lowercase();
+            let forbidden = [
+                "include",
+                "filter.",
+                "external",
+                "textconv",
+                "driver",
+                "alternaterefscommand",
+                "sshcommand",
+                "gitproxy",
+                "insteadof",
+                "worktreeconfig",
+            ];
+            if forbidden
+                .iter()
+                .any(|key| lower.contains(&key.to_ascii_lowercase()))
+            {
+                return Err(VerifyError::Conflict("unsafe git config; remove includes, filters, external commands, or repository overrides".into()));
+            }
+        } else if contents
+            .lines()
+            .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        {
+            return Err(VerifyError::Conflict(format!(
+                "unsafe non-empty git metadata file {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_trusted_policy(
     target_store: &Store,
     id: &str,
@@ -343,6 +487,9 @@ fn validate_trusted_policy(
     policy_ref: &str,
     require_commit: Option<&str>,
 ) -> std::result::Result<VerifyMode, VerifyError> {
+    if !cfg!(target_os = "linux") {
+        return Err(VerifyError::Usage("linux-only gated verification".into()));
+    }
     let target_root = fs::canonicalize(&target_store.root)
         .map_err(|error| VerifyError::Usage(format!("invalid target root: {error}")))?;
     let policy_root = fs::canonicalize(spec_root)
@@ -355,6 +502,9 @@ fn validate_trusted_policy(
             "--spec-root and target worktree must be separate, non-nested repositories".into(),
         ));
     }
+
+    preflight_git_hygiene(&target_root)?;
+    preflight_git_hygiene(&policy_root)?;
 
     let git_version = git_text(&policy_root, &["--version"])?;
     let version = git_version
@@ -384,17 +534,25 @@ fn validate_trusted_policy(
             "target and policy paths must be git worktree roots".into(),
         ));
     }
+    if git_text(&policy_root, &["rev-parse", "--show-object-format"])? != "sha1"
+        || git_text(&target_root, &["rev-parse", "--show-object-format"])? != "sha1"
+    {
+        return Err(VerifyError::Usage(
+            "only SHA-1 git repositories are supported".into(),
+        ));
+    }
     if git_common_dir(&target_root)? == git_common_dir(&policy_root)? {
         return Err(VerifyError::Usage(
             "target and policy repositories must have distinct git common directories".into(),
         ));
     }
-
-    if !((policy_ref.starts_with("refs/remotes/origin/")
-        || policy_ref.starts_with("refs/remotes/upstream/"))
-        && !policy_ref.ends_with("/HEAD")
-        && !policy_ref.contains("..")
-        && !policy_ref.chars().any(char::is_whitespace))
+    if !([
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+        "refs/remotes/upstream/main",
+        "refs/remotes/upstream/master",
+    ]
+    .contains(&policy_ref))
         && !(policy_ref.len() == 40 && policy_ref.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
         return Err(VerifyError::Usage(
@@ -403,7 +561,12 @@ fn validate_trusted_policy(
     }
     let policy_commit = git_text(
         &policy_root,
-        &["rev-parse", "--verify", &format!("{policy_ref}^{{commit}}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{policy_ref}^{{commit}}"),
+        ],
     )?;
     if policy_commit.len() != 40 || !policy_commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(VerifyError::Conflict(
@@ -417,39 +580,51 @@ fn validate_trusted_policy(
     }
     let policy_status = git_text(
         &policy_root,
-        &[
-            "status",
-            "--porcelain",
-            "--",
-            ".espalier/specs.jsonl",
-            ".espalier/plans.jsonl",
-        ],
+        &["status", "--porcelain", "--untracked-files=all"],
     )?;
     if !policy_status.is_empty() {
         return Err(VerifyError::Conflict(
-            "trusted policy files have uncommitted changes".into(),
+            "trusted policy checkout is not clean".into(),
         ));
     }
-    if git_text(&policy_root, &["rev-parse", "--show-object-format"])? != "sha1"
-        || git_text(&target_root, &["rev-parse", "--show-object-format"])? != "sha1"
-    {
-        return Err(VerifyError::Usage(
-            "only SHA-1 git repositories are supported".into(),
-        ));
-    }
+    let refs = git_text(
+        &policy_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/remotes/origin",
+            "refs/remotes/upstream",
+        ],
+    )?;
     let trusted_refs = [
         "refs/remotes/origin/main",
         "refs/remotes/origin/master",
         "refs/remotes/upstream/main",
         "refs/remotes/upstream/master",
     ];
-    let reachable = trusted_refs.iter().any(|reference| {
-        verify_git(
+    let mut reachable = false;
+    for reference in trusted_refs
+        .iter()
+        .filter(|reference| refs.lines().any(|line| line == **reference))
+    {
+        let output = verify_git(
             &policy_root,
             &["merge-base", "--is-ancestor", &policy_commit, reference],
-        )
-        .is_ok_and(|output| output.status.success())
-    });
+        )?;
+        match output.status.code() {
+            Some(0) => {
+                reachable = true;
+                break;
+            }
+            Some(1) => {}
+            _ => {
+                return Err(VerifyError::CommandFailed(format!(
+                    "checking policy ancestry against {reference} failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+    }
     if !reachable {
         return Err(VerifyError::Conflict(format!(
             "policy_ref {policy_ref} ({policy_commit}) is not reachable from a trusted remote mainline ref"
@@ -547,22 +722,6 @@ pub(crate) fn verify_with_options(
     if options.timeout == Some(0) {
         return Err(VerifyError::Usage("invalid timeout: must be greater than zero".into()).into());
     }
-    let mut target_ticket = false;
-    for kind in [Kind::Spec, Kind::Plan] {
-        let records: Vec<serde_json::Value> = records(&store.path(kind, "")).map_err(|error| {
-            VerifyError::CommandFailed(format!("reading target metadata: {error}"))
-        })?;
-        for record in records {
-            if record.get("ticket").is_some() {
-                if !record["ticket"].is_object() {
-                    return Err(
-                        VerifyError::Usage("malformed target ticket metadata".into()).into(),
-                    );
-                }
-                target_ticket = true;
-            }
-        }
-    }
     let gated_options = options.spec_root.is_some()
         || options.policy_ref.is_some()
         || options.require_commit.is_some()
@@ -572,9 +731,6 @@ pub(crate) fn verify_with_options(
         return Err(
             VerifyError::Usage("--policy-ref cannot be used without --spec-root".into()).into(),
         );
-    }
-    if target_ticket && options.spec_root.is_none() {
-        return Err(VerifyError::Usage("ticket-bearing spec requires --spec-root".into()).into());
     }
     let mode = if gated_options {
         let Some(spec_root) = options.spec_root.as_deref() else {
@@ -599,7 +755,9 @@ pub(crate) fn verify_with_options(
     };
     match mode {
         VerifyMode::V1Ungated => match options.timeout {
-            Some(timeout) => verify_with_timeout(store, id, Some(Duration::from_secs(timeout))),
+            Some(timeout) => {
+                verify_with_timeout(store, id, Some(Duration::from_secs(timeout)), true)
+            }
             None => verify(store, id),
         },
         VerifyMode::V1Gated | VerifyMode::V2Gated => Err(VerifyError::CommandFailed(format!(
@@ -610,25 +768,55 @@ pub(crate) fn verify_with_options(
 }
 
 pub(crate) fn verify(store: &Store, id: &str) -> Result<serde_json::Value> {
-    verify_with_timeout(store, id, None)
+    verify_with_timeout(store, id, None, true)
 }
 
 fn verify_with_timeout(
     store: &Store,
     id: &str,
     timeout: Option<Duration>,
+    inspect_ungated_ticket: bool,
 ) -> Result<serde_json::Value> {
     let _lock = store.lock()?;
+    if inspect_ungated_ticket {
+        for kind in [Kind::Spec, Kind::Plan] {
+            let values: Vec<serde_json::Value> =
+                records(&store.path(kind, "")).map_err(|error| {
+                    VerifyError::CommandFailed(format!("reading target metadata: {error}"))
+                })?;
+            if values.iter().any(|record| record.get("ticket").is_some()) {
+                if values.iter().any(|record| {
+                    record
+                        .get("ticket")
+                        .is_some_and(|ticket| !ticket.is_object())
+                }) {
+                    return Err(
+                        VerifyError::Usage("malformed target ticket metadata".into()).into(),
+                    );
+                }
+                return Err(
+                    VerifyError::Usage("ticket-bearing spec requires --spec-root".into()).into(),
+                );
+            }
+        }
+    }
     let kind = resolve(store, id)?;
     let cmds = commands(store, kind, id)?;
     let mut new = Vec::new();
     for command in cmds {
         let (hash, commit) = snapshot(store, kind, id)?;
-        let mut child = Command::new("sh")
+        let mut command_process = Command::new("sh");
+        command_process
             .args(["-c", &command])
             .current_dir(&store.root)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command_process.process_group(0);
+        }
+        let mut child = command_process
             .spawn()
             .with_context(|| format!("running acceptance command: {command}"))?;
         let result = if let Some(timeout) = timeout {
@@ -638,6 +826,11 @@ fn verify_with_timeout(
                     break status;
                 }
                 if start.elapsed() >= timeout {
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    }
+                    #[cfg(not(unix))]
                     let _ = child.kill();
                     break child.wait()?;
                 }
@@ -708,7 +901,9 @@ pub(crate) fn guard(store: &Store, kind: Kind, id: &str) -> Result<()> {
         .iter()
         .any(|record| record["id"] == id && record["ticket"]["schema"].as_u64().unwrap_or(1) >= 2)
     {
-        bail!("gated tasks require orca-ops accept / pr-ship --espalier-id, or explicit coordinator --force");
+        bail!(
+            "gated tasks require orca-ops accept / pr-ship --espalier-id, or explicit coordinator --force"
+        );
     }
 
     let receipts: Vec<Receipt> = records(&store.dir().join("receipts.jsonl"))?;
@@ -716,7 +911,9 @@ pub(crate) fn guard(store: &Store, kind: Kind, id: &str) -> Result<()> {
         .iter()
         .any(|r| r.kind == kind_name(kind) && r.id == id && r.schema >= 2)
     {
-        bail!("gated tasks require orca-ops accept / pr-ship --espalier-id, or explicit coordinator --force");
+        bail!(
+            "gated tasks require orca-ops accept / pr-ship --espalier-id, or explicit coordinator --force"
+        );
     }
 
     let cmds = commands(store, kind, id)?;
@@ -726,10 +923,7 @@ pub(crate) fn guard(store: &Store, kind: Kind, id: &str) -> Result<()> {
     let (hash, _) = snapshot(store, kind, id)?;
     for command in cmds {
         let receipt = receipts.iter().rev().find(|r| {
-            r.schema < 2
-                && r.kind == kind_name(kind)
-                && r.id == id
-                && r.command == command
+            r.schema < 2 && r.kind == kind_name(kind) && r.id == id && r.command == command
         });
         let state = status(receipt, &hash);
         if state != "pass" {

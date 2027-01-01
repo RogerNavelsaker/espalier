@@ -488,7 +488,7 @@ fn verify_gated_options_fail_closed_before_legacy_execution() {
     assert_eq!(rejected.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&rejected.stdout)
-            .contains("ticket-bearing spec requires --spec-root")
+            .contains("gated verification requires --spec-root")
     );
 
     let rejected = output(
@@ -533,6 +533,35 @@ fn timeout_alone_stays_v1_ungated_and_stops_command() {
     assert!(start.elapsed() < std::time::Duration::from_secs(3));
     assert_eq!(report["status"], "fail");
     assert!(report["receipts"][0]["schema"].is_null());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn timeout_kills_descendants_in_command_process_group() {
+    let root = project("verify-timeout-process-group");
+    run(&root, &["init", "--format", "json"]);
+    let marker = root.join("child-survived");
+    let command = format!("cmd: sleep 2; echo alive > {}", marker.display());
+    run(
+        &root,
+        &[
+            "spec",
+            "create",
+            "s",
+            "--title",
+            "Timeout group",
+            "--acceptance",
+            &command,
+            "--format",
+            "json",
+        ],
+    );
+    let start = std::time::Instant::now();
+    let report = run(&root, &["verify", "s", "--timeout", "1", "--format", "json"]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(report["status"], "fail");
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+    assert!(!marker.exists(), "timed-out descendant wrote its marker");
     let _ = fs::remove_dir_all(root);
 }
 
@@ -623,6 +652,8 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
             .success()
     );
 
+    fs::write(target.join(".espalier/specs.jsonl"), "not valid json\n").unwrap();
+
     let result = output(
         &target,
         &[
@@ -641,6 +672,67 @@ fn trusted_policy_ticket_selects_v2_from_committed_policy_only() {
         String::from_utf8_lossy(&result.stdout).contains("V2Gated command execution is disabled")
     );
     assert!(!target.join("should-not-run").exists());
+
+    let short_ref = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "origin/main",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(short_ref.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&short_ref.stdout).contains("full trusted remote ref"));
+
+    let untracked = policy.join("untracked-policy-fixture");
+    fs::write(&untracked, "inert fixture\n").unwrap();
+    let dirty = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(dirty.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&dirty.stdout).contains("trusted policy checkout is not clean")
+    );
+    fs::remove_file(untracked).unwrap();
+
+    let git_config = policy.join(".git/config");
+    let original_config = fs::read_to_string(&git_config).unwrap();
+    fs::write(
+        &git_config,
+        format!("{original_config}\n[core]\nalternateRefsCommand = echo unsafe\n"),
+    )
+    .unwrap();
+    let poisoned = output(
+        &target,
+        &[
+            "verify",
+            "s",
+            "--spec-root",
+            policy.to_str().unwrap(),
+            "--policy-ref",
+            "refs/remotes/origin/main",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(poisoned.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&poisoned.stdout).contains("unsafe git config"));
+    fs::write(&git_config, original_config).unwrap();
     let _ = fs::remove_dir_all(target);
     let _ = fs::remove_dir_all(policy);
 }
@@ -836,7 +928,7 @@ fn trusted_policy_preflight_binds_commit_and_rejects_bad_roots_or_refs() {
             "--spec-root",
             policy.to_str().unwrap(),
             "--policy-ref",
-            "refs/remotes/origin/topic",
+            &topic_commit,
             "--require-commit",
             &target_commit,
             "--format",
