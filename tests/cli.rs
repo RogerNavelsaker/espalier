@@ -1099,6 +1099,7 @@ fn trusted_policy_preflight_binds_commit_and_rejects_bad_roots_or_refs() {
         "cmd: true",
         "cmd: head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2",
         "cmd: test ! -t 0",
+        "cmd: (sleep 1; touch gated-child-survived) &",
         nested_cli_command
     ]);
     fs::write(&policy_metadata, format!("{policy_record}\n")).unwrap();
@@ -1130,7 +1131,7 @@ fn trusted_policy_preflight_binds_commit_and_rejects_bad_roots_or_refs() {
     );
     let report: Value = serde_json::from_slice(&verified.stdout).unwrap();
     assert_eq!(report["data"]["status"], "pass");
-    assert_eq!(report["data"]["receipts"].as_array().unwrap().len(), 4);
+    assert_eq!(report["data"]["receipts"].as_array().unwrap().len(), 5);
     assert!(report["data"]["receipts"].as_array().unwrap().iter().all(|receipt| receipt["schema"] == 2 && receipt["policy_commit"] == policy_commit));
     let output_receipt = report["data"]["receipts"].as_array().unwrap().iter().find(|receipt| receipt["command"].as_str().unwrap().starts_with("head -c")).unwrap();
     assert_eq!(output_receipt["stdout_sha256"].as_str().unwrap().len(), 64);
@@ -1144,7 +1145,9 @@ fn trusted_policy_preflight_binds_commit_and_rejects_bad_roots_or_refs() {
     assert_eq!(stdin_receipt["status"], "pass");
     let typed_report: VerifyReport = serde_json::from_value(report["data"].clone()).unwrap();
     assert_eq!(typed_report.status, "pass");
-    assert_eq!(typed_report.receipts.len(), 4);
+    assert_eq!(typed_report.receipts.len(), 5);
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert!(!target.join("gated-child-survived").exists());
 
     let allowed_dirty_file = target.join("allowed-dirty-fixture");
     fs::write(&allowed_dirty_file, "inert allowed-dirty fixture\n").unwrap();
@@ -1325,6 +1328,66 @@ fn trusted_policy_preflight_binds_commit_and_rejects_bad_roots_or_refs() {
     }));
     assert!(target.join("gated-created").exists());
     fs::remove_file(target.join("gated-created")).unwrap();
+
+    let policy_dirty_marker = policy.join("post-command-dirty");
+    policy_record["acceptance"] = serde_json::json!([format!(
+        "cmd: touch '{}'",
+        policy_dirty_marker.display()
+    )]);
+    fs::write(&policy_metadata, format!("{policy_record}\n")).unwrap();
+    assert!(Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "policy dirtiness fixture"
+        ])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    let policy_dirty_commit = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&policy)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    assert!(Command::new("git")
+        .args(["update-ref", "refs/remotes/origin/main", &policy_dirty_commit])
+        .current_dir(&policy)
+        .status()
+        .unwrap()
+        .success());
+    let dirty_policy_result = output(&target, &[
+        "verify", "s", "--spec-root", policy.to_str().unwrap(), "--policy-ref",
+        "refs/remotes/origin/main", "--require-commit", &target_commit, "--format", "json",
+    ]);
+    assert_eq!(dirty_policy_result.status.code(), Some(4));
+    assert_eq!(serde_json::from_slice::<Value>(&dirty_policy_result.stdout).unwrap()["error"]["code"], "conflict");
+    let dirty_policy_receipts: Vec<Value> = fs::read_to_string(target.join(".espalier/receipts.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(dirty_policy_receipts.iter().any(|receipt| {
+        receipt["command"].as_str().unwrap().contains("post-command-dirty")
+            && receipt["status"] == "stale"
+    }));
+    fs::remove_file(policy_dirty_marker).unwrap();
 
     let missing_commit = output(
         &target,

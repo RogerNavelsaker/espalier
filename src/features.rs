@@ -1507,6 +1507,13 @@ fn check_gated_repository_hygiene(
 ) -> std::result::Result<(), VerifyError> {
     preflight_git_hygiene(target_root)?;
     preflight_git_hygiene(policy_root)?;
+    let policy_changes = worktree_dirty(policy_root)?;
+    if !policy_changes.is_empty() {
+        return Err(VerifyError::Conflict(format!(
+            "trusted policy checkout is not clean: {}",
+            policy_changes.join(", ")
+        )));
+    }
     Ok(())
 }
 
@@ -2858,6 +2865,18 @@ mod verify_policy_tests {
             .unwrap();
         assert!(matches!(rejected, VerifyError::Conflict(_)));
         assert_eq!(fs::read_to_string(sentinel).unwrap(), "external sentinel\n");
+    }
+
+    #[test]
+    fn output_digest_reader_errors_are_not_replaced_with_empty_hashes() {
+        struct BrokenReader;
+        impl std::io::Read for BrokenReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("fixture read failure"))
+            }
+        }
+
+        assert!(hash_pipe(BrokenReader).is_err());
     }
 }
 pub(crate) fn check_seeds(store: &Store) -> Result<Vec<String>> {
