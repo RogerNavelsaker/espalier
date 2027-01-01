@@ -299,6 +299,8 @@ struct ValidatedCommand {
 struct ValidatedPolicy {
     mode: VerifyMode,
     kind: Kind,
+    policy_root: PathBuf,
+    target_root: PathBuf,
     policy_ref: String,
     policy_commit: String,
     target_commit: String,
@@ -317,6 +319,8 @@ impl ValidatedPolicy {
         !self.policy_commit.is_empty()
             && !self.target_commit.is_empty()
             && self.cwd.is_absolute()
+            && self.policy_root.is_absolute()
+            && self.target_root.is_absolute()
             && !self.timeout.is_zero()
             && !self.policy_ref.is_empty()
             && self
@@ -436,6 +440,21 @@ fn git_common_dir(root: &Path) -> std::result::Result<PathBuf, VerifyError> {
 }
 
 fn worktree_dirty(root: &Path) -> std::result::Result<Vec<String>, VerifyError> {
+    let tracked = verify_git(root, &["ls-files", "-v"])?;
+    if !tracked.status.success() {
+        return Err(VerifyError::CommandFailed(format!(
+            "git ls-files -v failed: {}",
+            String::from_utf8_lossy(&tracked.stderr).trim()
+        )));
+    }
+    if String::from_utf8_lossy(&tracked.stdout)
+        .lines()
+        .any(|line| !line.starts_with("H "))
+    {
+        return Err(VerifyError::Conflict(
+            "git index contains skip-worktree or assume-unchanged entries".into(),
+        ));
+    }
     let output = git_text(
         root,
         &[
@@ -445,13 +464,56 @@ fn worktree_dirty(root: &Path) -> std::result::Result<Vec<String>, VerifyError> 
             "--ignored=matching",
         ],
     )?;
+    let ignored_store_files = [
+        ".seeds/lock",
+        ".mulch/.lock",
+        ".truffle/write.lock",
+        ".mycelium/index.lock",
+        ".canopy/write.lock",
+        ".scion/.lock",
+        ".espalier/locks/.lock",
+        ".seeds/index.db",
+        ".seeds/index.db-wal",
+        ".seeds/index.db-shm",
+        ".seeds/index.db.lock",
+        ".mulch/index.db",
+        ".mulch/index.db-wal",
+        ".mulch/index.db-shm",
+        ".mulch/index.db.lock",
+        ".truffle/index.db",
+        ".truffle/index.db-wal",
+        ".truffle/index.db-shm",
+        ".truffle/index.db.lock",
+        ".mycelium/index.db",
+        ".mycelium/index.db-wal",
+        ".mycelium/index.db-shm",
+        ".mycelium/index.db.lock",
+        ".canopy/index.db",
+        ".canopy/index.db-wal",
+        ".canopy/index.db-shm",
+        ".canopy/index.db.lock",
+        ".espalier/index.db",
+        ".espalier/index.db-wal",
+        ".espalier/index.db-shm",
+        ".espalier/index.db.lock",
+        ".scion/index.db",
+        ".scion/index.db-wal",
+        ".scion/index.db-shm",
+        ".scion/index.db.lock",
+        ".seeds/index.db.source.jsonl",
+    ];
     Ok(output
         .lines()
         .filter(|line| {
             let path = line.get(3..).unwrap_or_default();
             let status = line.get(..2).unwrap_or_default();
-            !((status == "??" || status == "!!")
-                && (path == ".espalier" || path.starts_with(".espalier/")))
+            if status != "??" && status != "!!" {
+                return path != ".espalier/receipts.jsonl";
+            }
+            if path == ".espalier" || path.starts_with(".espalier/") {
+                return false;
+            }
+            !(status == "!!" && ignored_store_files.contains(&path))
         })
         .map(str::to_owned)
         .collect())
@@ -1258,6 +1320,8 @@ fn validate_trusted_policy(
     let result = ValidatedPolicy {
         mode,
         kind,
+        policy_root,
+        target_root,
         policy_ref: policy_ref.to_owned(),
         policy_commit,
         target_commit,
@@ -1276,6 +1340,640 @@ fn validate_trusted_policy(
         ));
     }
     Ok(result)
+}
+
+#[cfg(unix)]
+struct TargetDescriptors {
+    _root: std::os::fd::OwnedFd,
+    espalier: std::os::fd::OwnedFd,
+    locks: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+fn open_directory_at(
+    parent: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+    create: bool,
+) -> std::result::Result<std::os::fd::OwnedFd, VerifyError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|error| VerifyError::Usage(format!("invalid store directory name: {error}")))?;
+    let mut fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 && create && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), 0o755) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(VerifyError::CommandFailed(format!(
+                    "creating descriptor-anchored store directory: {error}"
+                )));
+            }
+        }
+        fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+    }
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ) {
+                VerifyError::Conflict(format!(
+                    "unsafe symlink or non-directory in target store: {error}"
+                ))
+            } else {
+                VerifyError::CommandFailed(format!("opening target store directory: {error}"))
+            },
+        );
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_target_descriptors(root: &Path) -> std::result::Result<TargetDescriptors, VerifyError> {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+    let path = std::ffi::CString::new(root.as_os_str().as_encoded_bytes())
+        .map_err(|error| VerifyError::Usage(format!("invalid target path: {error}")))?;
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(VerifyError::Conflict(format!(
+            "opening canonical target root failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let root_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let mut opened = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(root_fd.as_raw_fd(), &mut opened) } < 0 {
+        return Err(VerifyError::CommandFailed(format!(
+            "checking opened target root failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let metadata = fs::metadata(root).map_err(|error| {
+        VerifyError::CommandFailed(format!("checking target root metadata: {error}"))
+    })?;
+    use std::os::unix::fs::MetadataExt;
+    if opened.st_dev != metadata.dev() || opened.st_ino != metadata.ino() {
+        return Err(VerifyError::Conflict(
+            "canonical target root changed while opening its descriptor".into(),
+        ));
+    }
+    let espalier = open_directory_at(root_fd.as_fd(), ".espalier", true)?;
+    let locks = open_directory_at(espalier.as_fd(), "locks", true)?;
+    Ok(TargetDescriptors {
+        _root: root_fd,
+        espalier,
+        locks,
+    })
+}
+
+#[cfg(unix)]
+fn read_receipts_at(
+    dir: std::os::fd::BorrowedFd<'_>,
+) -> std::result::Result<Vec<Receipt>, VerifyError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = std::ffi::CString::new("receipts.jsonl").unwrap();
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(Vec::new());
+        }
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Err(VerifyError::Conflict(
+                "target receipts.jsonl is a symlink".into(),
+            ));
+        }
+        return Err(VerifyError::CommandFailed(format!(
+            "opening target receipts failed: {error}"
+        )));
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(|error| {
+        VerifyError::CommandFailed(format!("checking target receipts: {error}"))
+    })?;
+    if !metadata.is_file() {
+        return Err(VerifyError::Conflict(
+            "target receipts.jsonl is not a regular file".into(),
+        ));
+    }
+    let mut text = String::new();
+    use std::io::Read;
+    file.read_to_string(&mut text)
+        .map_err(|error| VerifyError::CommandFailed(format!("reading target receipts: {error}")))?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).map_err(|error| {
+                VerifyError::CommandFailed(format!("malformed target receipt: {error}"))
+            })
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn write_receipts_at(
+    dir: std::os::fd::BorrowedFd<'_>,
+    receipts: &[Receipt],
+) -> std::result::Result<(), VerifyError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+    let mut data = String::new();
+    for receipt in receipts {
+        data.push_str(&serde_json::to_string(receipt).map_err(|error| {
+            VerifyError::CommandFailed(format!("serializing receipt: {error}"))
+        })?);
+        data.push('\n');
+    }
+    let temp = format!(
+        ".receipts-{}-{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    );
+    let temp_c = std::ffi::CString::new(temp.as_bytes()).unwrap();
+    let dest_c = std::ffi::CString::new("receipts.jsonl").unwrap();
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            temp_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if fd < 0 {
+        return Err(VerifyError::CommandFailed(format!(
+            "creating temporary receipt file failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    use std::io::Write;
+    if let Err(error) = file
+        .write_all(data.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), temp_c.as_ptr(), 0);
+        }
+        return Err(VerifyError::CommandFailed(format!(
+            "writing temporary receipt file failed: {error}"
+        )));
+    }
+    drop(file);
+    if unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            temp_c.as_ptr(),
+            dir.as_raw_fd(),
+            dest_c.as_ptr(),
+        )
+    } < 0
+    {
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), temp_c.as_ptr(), 0);
+        }
+        return Err(VerifyError::CommandFailed(format!(
+            "installing target receipt file failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if unsafe { libc::fsync(dir.as_raw_fd()) } < 0 {
+        return Err(VerifyError::CommandFailed(format!(
+            "syncing receipt directory failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+fn policy_file_at_commit(
+    policy_root: &Path,
+    commit: &str,
+    path: &str,
+) -> std::result::Result<Vec<u8>, VerifyError> {
+    let output = verify_git(policy_root, &["show", &format!("{commit}:{path}")])?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let listing = verify_git(policy_root, &["ls-tree", commit, "--", path])?;
+    if !listing.status.success() {
+        return Err(VerifyError::CommandFailed(format!(
+            "checking committed policy file {path} failed"
+        )));
+    }
+    if listing.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    Err(VerifyError::CommandFailed(format!(
+        "reading committed policy file {path} failed"
+    )))
+}
+
+fn snapshot_target_gated(
+    policy_root: &Path,
+    policy_commit: &str,
+    target_store: &Store,
+) -> std::result::Result<(String, String, String), VerifyError> {
+    let spec_data = policy_file_at_commit(policy_root, policy_commit, ".espalier/specs.jsonl")?;
+    let plan_data = policy_file_at_commit(policy_root, policy_commit, ".espalier/plans.jsonl")?;
+    let mut policy_hasher = blake3::Hasher::new();
+    hash_part(&mut policy_hasher, &spec_data);
+    hash_part(&mut policy_hasher, &plan_data);
+    let policy_hash = policy_hasher.finalize().to_hex().to_string();
+
+    let output = verify_git(
+        &target_store.root,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(VerifyError::CommandFailed(format!(
+            "listing target files failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let mut paths = Vec::new();
+    for bytes in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        let path = git_path(bytes).map_err(|error| {
+            VerifyError::CommandFailed(format!("decoding tracked path failed: {error}"))
+        })?;
+        if path.components().next().is_some_and(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .starts_with(".espalier")
+        }) {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    paths.dedup();
+    let mut hasher = blake3::Hasher::new();
+    for path in paths {
+        let full = target_store.root.join(&path);
+        match fs::symlink_metadata(&full) {
+            Ok(metadata) if metadata.file_type().is_symlink() => continue,
+            Ok(metadata) if metadata.is_file() => {
+                hash_part(&mut hasher, path.as_os_str().as_encoded_bytes());
+                hash_part(
+                    &mut hasher,
+                    &fs::read(&full).map_err(|error| {
+                        VerifyError::CommandFailed(format!("reading target file failed: {error}"))
+                    })?,
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    hasher.update(&metadata.permissions().mode().to_le_bytes());
+                }
+            }
+            Ok(_) => hash_part(&mut hasher, path.as_os_str().as_encoded_bytes()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hash_part(&mut hasher, path.as_os_str().as_encoded_bytes());
+                hasher.update(b"deleted");
+            }
+            Err(error) => {
+                return Err(VerifyError::CommandFailed(format!(
+                    "checking target file failed: {error}"
+                )));
+            }
+        }
+    }
+    hasher.update(policy_hash.as_bytes());
+    let commit = git_text(&target_store.root, &["rev-parse", "HEAD"])?;
+    hasher.update(commit.as_bytes());
+    Ok((hasher.finalize().to_hex().to_string(), commit, policy_hash))
+}
+
+struct GatedTempDir(PathBuf);
+
+impl Drop for GatedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_gated_tempdir() -> std::result::Result<GatedTempDir, VerifyError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+    for _ in 0..128 {
+        let path = std::env::temp_dir().join(format!(
+            "espalier-verify-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(
+                        |error| {
+                            VerifyError::CommandFailed(format!(
+                                "setting verifier temporary directory permissions: {error}"
+                            ))
+                        },
+                    )?;
+                }
+                return Ok(GatedTempDir(path));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(VerifyError::CommandFailed(format!(
+                    "creating verifier temporary directory: {error}"
+                )));
+            }
+        }
+    }
+    Err(VerifyError::CommandFailed(
+        "could not allocate a unique verifier temporary directory".into(),
+    ))
+}
+
+fn sanitized_path(target_root: &Path) -> String {
+    let parent = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let entries = std::env::split_paths(&parent)
+        .filter(|entry| entry.is_absolute())
+        .filter_map(|entry| fs::canonicalize(&entry).ok())
+        .filter(|entry| !entry.starts_with(target_root))
+        .collect::<Vec<_>>();
+    std::env::join_paths(entries)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "/usr/bin:/bin".into())
+}
+
+fn create_child_environment(
+    temp: &Path,
+    policy: &ValidatedPolicy,
+) -> std::result::Result<Vec<(String, String)>, VerifyError> {
+    let home = temp.join("home");
+    let cache = temp.join("cache");
+    let state = temp.join("state");
+    let config = temp.join("config");
+    let cargo_home = temp.join("cargo-home");
+    let cargo_target = temp.join("cargo-target");
+    let tmp = temp.join("tmp");
+    for path in [
+        &home,
+        &cache,
+        &state,
+        &config,
+        &cargo_home,
+        &cargo_target,
+        &tmp,
+    ] {
+        fs::create_dir(path).map_err(|error| {
+            VerifyError::CommandFailed(format!("creating isolated command directory: {error}"))
+        })?;
+    }
+    let mut values = vec![
+        ("PATH".to_owned(), sanitized_path(&policy.target_root)),
+        ("HOME".to_owned(), home.display().to_string()),
+        ("XDG_CACHE_HOME".to_owned(), cache.display().to_string()),
+        ("XDG_STATE_HOME".to_owned(), state.display().to_string()),
+        ("XDG_CONFIG_HOME".to_owned(), config.display().to_string()),
+        ("TMPDIR".to_owned(), tmp.display().to_string()),
+        ("CARGO_HOME".to_owned(), cargo_home.display().to_string()),
+        (
+            "CARGO_TARGET_DIR".to_owned(),
+            cargo_target.display().to_string(),
+        ),
+        ("CARGO_NET_OFFLINE".to_owned(), "true".to_owned()),
+        ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
+        ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+        ("GIT_ATTR_NOSYSTEM".to_owned(), "1".to_owned()),
+        ("GIT_NO_REPLACE_OBJECTS".to_owned(), "1".to_owned()),
+        (
+            "GIT_ATTR_SOURCE".to_owned(),
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
+        ),
+    ];
+    for name in ["LANG", "LC_ALL"] {
+        if let Ok(value) = std::env::var(name)
+            && !value.chars().any(char::is_control)
+        {
+            values.push((name.to_owned(), value));
+        }
+    }
+    let rustup = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".rustup")))
+        .filter(|path| path.is_absolute() && path.is_dir());
+    if let Some(rustup) = rustup {
+        values.push(("RUSTUP_HOME".into(), rustup.display().to_string()));
+    }
+    if let Some(vendor) = &policy.cargo_vendor_dir {
+        let vendor = vendor.to_str().ok_or_else(|| {
+            VerifyError::Usage("vendor path must be valid UTF-8 for cargo configuration".into())
+        })?;
+        if vendor.chars().any(char::is_control) {
+            return Err(VerifyError::Usage(
+                "vendor path must not contain control characters".into(),
+            ));
+        }
+        let escaped = vendor.replace('\\', "\\\\").replace('"', "\\\"");
+        let config_path = cargo_home.join("config.toml");
+        fs::write(
+            config_path,
+            format!(
+                "[source.crates-io]\nreplace-with = \"vendored-sources\"\n[source.vendored-sources]\ndirectory = \"{escaped}\"\n"
+            ),
+        )
+        .map_err(|error| {
+            VerifyError::CommandFailed(format!("writing temporary cargo vendor config: {error}"))
+        })?;
+    }
+    Ok(values)
+}
+
+struct CommandResult {
+    exit_code: Option<i32>,
+    passed: bool,
+    stdout_sha256: String,
+    stderr_sha256: String,
+}
+
+fn hash_pipe<R: std::io::Read>(mut reader: R) -> std::io::Result<String> {
+    let mut digest = rhizome::hash::Sha256Stream::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(digest.finish())
+}
+
+#[cfg(target_os = "linux")]
+fn execute_gated_command(
+    command: &ValidatedCommand,
+    policy: &ValidatedPolicy,
+    cwd_fd: std::os::fd::BorrowedFd<'_>,
+    env: &[(String, String)],
+) -> std::result::Result<CommandResult, VerifyError> {
+    use std::{
+        io,
+        os::{fd::AsRawFd, unix::process::CommandExt},
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+    };
+    let mut child_command = if let Some(argv) = &command.argv {
+        let mut child_command = Command::new(&argv[0]);
+        child_command.args(&argv[1..]);
+        child_command
+    } else {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", &command.text]);
+        shell
+    };
+    child_command
+        .env_clear()
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let raw_cwd_fd = cwd_fd.as_raw_fd();
+    // SAFETY: setsid and fchdir are async-signal-safe and use an already-open directory fd.
+    unsafe {
+        child_command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fchdir(raw_cwd_fd) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = child_command.spawn().map_err(|error| {
+        VerifyError::CommandFailed(format!("starting acceptance command: {error}"))
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        VerifyError::CommandFailed("acceptance stdout pipe was not created".into())
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        VerifyError::CommandFailed("acceptance stderr pipe was not created".into())
+    })?;
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("espalier-verify-stdout".into())
+        .spawn(move || {
+            let _ = stdout_tx.send(hash_pipe(stdout));
+        })
+        .map_err(|error| VerifyError::CommandFailed(format!("starting stdout drain: {error}")))?;
+    thread::Builder::new()
+        .name("espalier-verify-stderr".into())
+        .spawn(move || {
+            let _ = stderr_tx.send(hash_pipe(stderr));
+        })
+        .map_err(|error| VerifyError::CommandFailed(format!("starting stderr drain: {error}")))?;
+
+    let pid = child.id() as libc::pid_t;
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(50);
+    let mut timed_out = false;
+    let mut unexpected_reap = false;
+    loop {
+        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if error.raw_os_error() == Some(libc::ECHILD) {
+                unexpected_reap = true;
+                break;
+            }
+            return Err(VerifyError::CommandFailed(format!(
+                "waitid failed: {error}"
+            )));
+        }
+        if unsafe { info.si_pid() } != 0 {
+            unsafe {
+                libc::killpg(pid, libc::SIGKILL);
+            }
+            break;
+        }
+        if start.elapsed() >= policy.timeout {
+            timed_out = true;
+            unsafe {
+                libc::killpg(pid, libc::SIGKILL);
+            }
+            break;
+        }
+        thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(500));
+    }
+    let status = child.wait().ok();
+    let stdout_sha256 = stdout_rx
+        .recv_timeout(Duration::from_secs(2))
+        .ok()
+        .and_then(std::result::Result::ok)
+        .unwrap_or_default();
+    let stderr_sha256 = stderr_rx
+        .recv_timeout(Duration::from_secs(2))
+        .ok()
+        .and_then(std::result::Result::ok)
+        .unwrap_or_default();
+    Ok(CommandResult {
+        exit_code: if timed_out || unexpected_reap {
+            None
+        } else {
+            status.and_then(|status| status.code())
+        },
+        passed: !timed_out
+            && !unexpected_reap
+            && status
+                .as_ref()
+                .is_some_and(std::process::ExitStatus::success),
+        stdout_sha256,
+        stderr_sha256,
+    })
 }
 
 pub(crate) fn verify_with_options(
